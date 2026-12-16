@@ -7,14 +7,18 @@ are all done by `htnwallet`, unmodified.
 > **Requires HTND.** This app needs `htnwallet` and `htnctl` from the official Hoosat node software,
 > **[HTND](https://github.com/HoosatNetwork/HTND)**, and a Hoosat node to connect to (with
 > `--utxoindex` on). Get them from HTND's releases page and put them in the same folder as this app.
+> **Version 1.3.0 needs `htnwallet` 2.19.2 or newer**: with an older one the app says so and doesn't start it.
 
-Version 1.0.1, for Windows and Linux.
+Version 1.3.0, for Windows and Linux.
 
 - **Create or restore a wallet** with the Setup Wizard: a new 24-word seed phrase, or restore from a
   seed phrase, an HTN web wallet backup, or a private key.
 - **See your balance** per address, with your own labels, and add new addresses.
 - **Send** to another wallet, or **transfer between your own addresses**.
 - **Auto-compound** an address's coins, and see **transaction history** from the HTN explorer.
+- **Quantum-safe (ML-DSA) addresses.** Turn them on for a wallet you already have, make new addresses
+  that resist quantum computers, **move** the coins from your older addresses to one, and
+  **choose which addresses to show**. See [Quantum-safe addresses](#quantum-safe-addresses).
 
 Use it at your own risk: see the licence below.
 
@@ -51,6 +55,33 @@ htnwallet makes the 24-word seed phrase; the app shows it to write down, then ch
 
 The pictures use sample data, not a real wallet.
 
+## Quantum-safe addresses
+
+Hoosat supports ML-DSA addresses, which are built to resist quantum computers. They come from the same
+24-word seed phrase as your other addresses, so you don't need a new backup. The app does none of the
+cryptography: `htnwallet` makes the keys and signs, as always.
+
+- **Turn on.** A wallet made by an older `htnwallet` gets a banner offering to add the quantum-safe keys.
+  The app stops `htnwallet`, adds them, starts it again and waits for it to sync, with every step shown.
+  Your balance and your older addresses don't change. Before anything is written, the app saves a copy of
+  your wallet file beside it (`keys.json.before-quantum`). It holds your encrypted seed phrase, so keep it
+  safe, or delete it once you've checked that everything works. A wrong password changes nothing.
+  A wallet that has used a very large number of addresses (tens of thousands, for example one that has
+  compounded for a long time) makes `htnwallet` ask for confirmation first: the app explains what that
+  costs, usually a minute or more and a wallet file of about 10 MB, and goes ahead when you press Turn on again.
+  It doesn't work for a wallet restored from a private key (there's no seed phrase to make the keys from) or for a multisig wallet.
+- **New addresses** are quantum-safe once the wallet has the keys. Quantum-safe addresses are listed first
+  and marked with a shield. Before the keys are added, the app warns you twice before it makes an older address.
+- **Move coins.** When coins sit on older addresses, for example from a mining payout, a banner offers to
+  send all of them to one of your quantum-safe addresses, or to a new one. It shows how many coins that
+  is and the fee (0.0001 HTN for each coin spent), and asks for your password. `htnwallet` can send
+  about 80 coins in one transaction, so a large pile goes in several. Coins that have just arrived can't
+  be moved for a few minutes. If you mine to this wallet, change your pool's payout address to a
+  quantum-safe one, or new rewards keep arriving on an older address.
+- **Manage addresses** hides addresses you don't use from the Wallet, Send and Receive pages, and from
+  your total if you choose. Nothing is deleted, and hidden coins are still yours. When a Send all would
+  also spend coins on hidden addresses, the app says so before you send.
+
 ## Privacy and your data
 
 Everything you type into the app stays on your computer. The app has no servers, no accounts,
@@ -60,8 +91,11 @@ no tracking and no analytics.
   sent anywhere.** They're handed straight to `htnwallet` on your computer. Only `htnwallet`
   keeps your wallet, in its own encrypted wallet file.
 - **What the app saves**, in its settings folder on your computer only: your settings, your
-  address labels, a copy of your transaction history, the address and amount of a send while it's
-  in progress, and htnwallet's start-up log. None of it contains a password, seed phrase or key.
+  address labels, which addresses you've hidden, a copy of your transaction history, the address and
+  amount of a send while it's in progress, and htnwallet's start-up log. None of it contains a
+  password, seed phrase or key. The one exception is the copy of your wallet file that Turn on keeps
+  beside the wallet file itself (see Quantum-safe addresses): it holds your encrypted seed phrase, just
+  as the wallet file does.
 - **What goes over the internet:**
   - `htnwallet` talks to the Hoosat node you choose in Settings, to read your balance and send
     your transactions. Transactions are public on the Hoosat network.
@@ -174,9 +208,9 @@ pip-compile --generate-hashes --allow-unsafe requirements-dev.in
 command line instead. Anything that can see the command lines of running programs can read them
 while the command runs:
 
-- **The wallet password**, during a send (a few seconds), and **for as long as an auto-compound
-  keeps running**, which can be hours or days. Also while the Setup Wizard creates or restores a
-  wallet.
+- **The wallet password**, during a send or a Move (a few seconds each), while Turn on adds the
+  quantum-safe keys, and **for as long as an auto-compound keeps running**, which can be hours or
+  days. Also while the Setup Wizard creates or restores a wallet.
 - **The private key**, when restoring from a private key, and **the backup's password**, when
   restoring from a web wallet backup file. Both only for the moment the restore runs. (Seed
   phrases are never passed this way: they go to `htnwallet` directly.)
