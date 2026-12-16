@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum, auto
 from pathlib import Path
+from typing import NamedTuple
 
 from guiwallet.core.commands import WalletContext, send_arguments
 from guiwallet.core.tools import Tool, WatchedRun, run_watched
@@ -81,6 +82,15 @@ class SendResult(Enum):
     MAY_HAVE_BEEN_SENT = auto()
 
 
+class SendAllDetails(NamedTuple):
+    """What the review window of a Send all says beyond the address: each is None when unknown or hidden."""
+
+    amount: str | None = None  # What it covers, before the fee.
+    fee: str | None = None
+    receives: str | None = None  # What the other side gets, after the fee.
+    hidden: str | None = None  # How much of it is on addresses the user has hidden.
+
+
 @dataclass(frozen=True)
 class SendRequest:
     """What the send form asked for. The password is deliberately not part of it."""
@@ -88,6 +98,7 @@ class SendRequest:
     to_address: str
     amount: str | None = None  # None means send everything.
     from_address: str | None = None
+    from_addresses: tuple[str, ...] = ()  # Several, for Move coins: send everything from just these.
 
     @property
     def send_all(self) -> bool:
@@ -101,6 +112,7 @@ class SendRequest:
             amount=self.amount,
             send_all=self.send_all,
             from_address=self.from_address,
+            from_addresses=self.from_addresses,
         )
 
 

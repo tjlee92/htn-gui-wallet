@@ -5,7 +5,6 @@ import time
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QIntValidator
 from PySide6.QtWidgets import (
-    QComboBox,
     QDialog,
     QFrame,
     QGridLayout,
@@ -100,10 +99,11 @@ class _FramedDialog(QDialog):
 class StartCompoundDialog(_FramedDialog):
     start_requested = Signal(str, int, str)  # To address, seconds, password.
 
-    def __init__(self, parent: QWidget, from_address: str, wallet_addresses: list[str]) -> None:
+    def __init__(self, parent: QWidget, from_address: str) -> None:
         super().__init__(parent, "Start auto-compound")
+        self.from_address = from_address
         intro = label(
-            "Combines the UTXOs of this address into one transaction at each interval, "
+            "Combines the UTXOs of this address into one transaction on the same address at each interval, "
             "until stopped or the application is closed.",
             "subtitle",
         )
@@ -114,14 +114,6 @@ class StartCompoundDialog(_FramedDialog):
         grid.setHorizontalSpacing(16)
         grid.setVerticalSpacing(10)
         _add_detail(grid, 0, "From", _selectable(from_address, "fullAddress"))
-        self.target = QComboBox()
-        self.target.addItem(f"Same address   ·   {shorten_address(from_address)}", from_address)
-        for address in wallet_addresses:
-            if address != from_address:
-                self.target.addItem(shorten_address(address), address)
-                self.target.setItemData(self.target.count() - 1, address, Qt.ItemDataRole.ToolTipRole)
-        grid.addWidget(label("To", "subtitle"), 1, 0)
-        grid.addWidget(self.target, 1, 1)
         self.interval = QLineEdit(str(DEFAULT_INTERVAL_SECONDS))
         self.interval.setValidator(QIntValidator(0, MAX_INTERVAL_SECONDS, self))
         self.interval.setFixedWidth(90)
@@ -130,8 +122,8 @@ class StartCompoundDialog(_FramedDialog):
         interval_row.addWidget(self.interval)
         interval_row.addWidget(label("seconds", "subtitle"))
         interval_row.addStretch()
-        grid.addWidget(label("Interval", "subtitle"), 2, 0)
-        grid.addLayout(interval_row, 2, 1)
+        grid.addWidget(label("Interval", "subtitle"), 1, 0)
+        grid.addLayout(interval_row, 1, 1)
         grid.setColumnStretch(1, 1)
         self.layout_.addLayout(grid)
 
@@ -154,14 +146,14 @@ class StartCompoundDialog(_FramedDialog):
             return
         self.busy = True
         self.error.hide()
-        for widget in (self.target, self.interval, self.password, self.cancel_button, self.start_button):
+        for widget in (self.interval, self.password, self.cancel_button, self.start_button):
             widget.setEnabled(False)
         self.start_button.setText("Starting…")
-        self.start_requested.emit(self.target.currentData(), seconds, password)
+        self.start_requested.emit(self.from_address, seconds, password)  # Always back into the same address.
 
     def show_error(self, message: str) -> None:
         super().show_error(message)
-        for widget in (self.target, self.interval, self.password, self.cancel_button):
+        for widget in (self.interval, self.password, self.cancel_button):
             widget.setEnabled(True)
         self.start_button.setText("Start")
         self.start_button.setEnabled(bool(self.password.text()))

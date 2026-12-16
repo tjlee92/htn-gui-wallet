@@ -45,8 +45,26 @@ func writeKeys(kind string) {
 		}
 	}
 	os.MkdirAll(filepath.Dir(path), 0o700)
-	os.WriteFile(path, []byte(`{"fake":"`+kind+`","password":"`+flag("password")+`"}`), 0o600)
+	os.WriteFile(path, []byte(keysJSON(kind, flag("password"), os.Getenv("FAKE_CREATE_MLDSA") == "1")), 0o600)
 	fmt.Printf("Wrote the keys into %s\n", path)
+}
+
+// keysJSON is shaped like htnwallet's keys file, so the app reads it the same way, but holds nothing
+// secret: the password is kept in the clear so the fake can check it. A private-key wallet has no seed
+// phrase, so it's "imported" with no mnemonics, like the real one. htnwallet 2.18+ adds "mldsa44".
+func keysJSON(kind, password string, mldsa44 bool) string {
+	mnemonics := `[{"cipher":"fake","salt":"fake"}]`
+	imported := ""
+	if kind == "key" {
+		mnemonics = `[]`
+		imported = `,"imported":{"fake":true}`
+	}
+	pool := ""
+	if mldsa44 {
+		pool = `,"mldsa44":{"externalPublicKeyHashes":["00"],"internalPublicKeyHashes":["00"]}`
+	}
+	return `{"version":1,"encryptedMnemonics":` + mnemonics + `,"publicKeys":["kpubfake"],"minimumSignatures":1,` +
+		`"fake":"` + kind + `","password":"` + password + `"` + imported + pool + `}`
 }
 
 // Addresses made by new-address, kept beside the binary so show-addresses lists them.
@@ -99,10 +117,18 @@ func main() {
 	}
 	switch os.Args[1] {
 	case "version":
-		fmt.Println("htnwallet version 0.0.0-sample")
+		if version := os.Getenv("FAKE_VERSION"); version != "" {
+			fmt.Println("htnwallet version " + version)
+		} else {
+			fmt.Println("htnwallet version 2.19.2-fake")
+		}
 	case "get-daemon-version":
 		requireDaemon()
-		fmt.Println("0.0.0-sample")
+		if version := os.Getenv("FAKE_VERSION"); version != "" {
+			fmt.Println(version)
+		} else {
+			fmt.Println("2.19.2-fake")
+		}
 	case "balance":
 		requireDaemon()
 		println("Address        Available        Pending")
@@ -244,6 +270,37 @@ func main() {
 			os.Exit(1)
 		}
 		writeKeys("key")
+	case "generate-mldsa44-keys":
+		// The real one's outputs, from htnwallet 2.19.2.
+		path := flag("keys-file")
+		if os.Getenv("FAKE_GENERATE") == "locked" {
+			fmt.Fprintf(os.Stderr, "%s is locked and cannot be used; stop any active wallet command using it\n", path)
+			os.Exit(1)
+		}
+		data, err := os.ReadFile(path)
+		if err != nil || !strings.Contains(string(data), `"password":"`+flag("password")+`"`) {
+			fmt.Fprintln(os.Stderr, "chacha20poly1305: message authentication failed")
+			os.Exit(1)
+		}
+		if strings.Contains(string(data), `"fake":"key"`) {
+			fmt.Fprintln(os.Stderr, "this wallet holds no mnemonic to derive ML-DSA-44 keys from")
+			os.Exit(1)
+		}
+		if strings.Contains(string(data), `"mldsa44"`) {
+			fmt.Println("The wallet already has ML-DSA-44 keys for at least 500 indexes per key chain")
+			return
+		}
+		if seconds, err := time.ParseDuration(os.Getenv("FAKE_GENERATE_TIME")); err == nil {
+			time.Sleep(seconds)
+		}
+		kind := "new"
+		for _, k := range []string{"import", "web", "new"} {
+			if strings.Contains(string(data), `"fake":"`+k+`"`) {
+				kind = k
+			}
+		}
+		os.WriteFile(path, []byte(keysJSON(kind, flag("password"), true)), 0o600)
+		fmt.Printf("Wrote ML-DSA-44 keys for at least 500 indexes per key chain into %s\n", path)
 	case "start-daemon":
 		if os.Getenv("FAKE_DAEMON") == "hang" { // Like htnwallet retrying a node it can't reach, forever.
 			time.Sleep(10 * time.Minute)

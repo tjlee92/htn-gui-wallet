@@ -62,6 +62,7 @@ def send_arguments(
     amount: str | None = None,
     send_all: bool = False,
     from_address: str | None = None,
+    from_addresses: tuple[str, ...] = (),
 ) -> list[str]:
     """Check the send form's values and build the arguments for `htnwallet send`."""
     if send_all == (amount is not None):
@@ -77,8 +78,8 @@ def send_arguments(
         arguments.append("--send-all")
     else:
         arguments.append(f"--send-amount={validate_amount(amount)}")
-    if from_address:
-        arguments.append(f"--from-address={validate_address(from_address, context.network)}")
+    for address in ([from_address] if from_address else []) + list(from_addresses):
+        arguments.append(f"--from-address={validate_address(address, context.network)}")
     # Without this, htnwallet moves the change to a brand new address on every send.
     arguments.append("-u")
     return arguments

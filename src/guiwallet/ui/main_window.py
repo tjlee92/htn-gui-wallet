@@ -14,7 +14,7 @@ from decimal import Decimal
 from enum import Enum, auto
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, Qt, QTimer, QUrl
+from PySide6.QtCore import QEvent, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QAction, QDesktopServices, QFont, QFontMetrics
 from PySide6.QtWidgets import (
     QApplication,
@@ -70,9 +70,11 @@ from guiwallet.core.daemon import (
     DaemonUnavailable,
     WalletSnapshot,
     close_daemon,
+    installed_version,
     daemon_node,
     last_log_line,
     port_is_open,
+    read_quantum_addresses,
     read_receive_addresses,
     read_wallet,
     running_daemon_version,
@@ -92,6 +94,21 @@ from guiwallet.core.send import (
     send_journal_path,
 )
 from guiwallet.core.labels import load_labels, save_labels, set_label
+from guiwallet.core.address_view import drop_stray_rows, hidden_among, load_view, save_view, without
+from guiwallet.core.move import MoveOutcome, move_coins, plan_move
+from guiwallet.core.mldsa import (
+    LargeWalletError,
+    TurnOnError,
+    WalletKind,
+    older_totals,
+    WrongPassword,
+    banner_for,
+    htnwallet_supports,
+    is_quantum,
+    listed_addresses,
+    turn_on,
+    wallet_kind,
+)
 from guiwallet.core.nodes import (
     OFFICIAL_PORT,
     OFFICIAL_RPC,
@@ -103,8 +120,9 @@ from guiwallet.core.nodes import (
     ping,
 )
 from guiwallet.core.settings import Settings, save_settings, settings_path
-from guiwallet.core.setup import tool_folders
+from guiwallet.core.setup import tool_folders, wallet_file
 from guiwallet.core.tools import Tool, ToolError, find_tool
+from guiwallet.core.validation import InvalidInput, validate_password
 from guiwallet.core.updates import (
     APP_REPO,
     CHECK_EVERY_SECONDS,
@@ -114,15 +132,34 @@ from guiwallet.core.updates import (
     UpdateCheckError,
     is_newer,
     latest_release,
+    plain_version,
 )
 from guiwallet.core.wallet import WalletOutputError, format_htn, format_htn_exact
 from guiwallet.ui import theme
 from guiwallet.ui.about_page import AboutPage
 from guiwallet.ui.address_dialog import AddAddressDialog
+from guiwallet.ui.addresses_dialog import ManageAddressesDialog
 from guiwallet.ui.background import run_in_background
 from guiwallet.ui.compound_dialog import OutsideCompoundsDialog, StartCompoundDialog, StopCompoundDialog
 from guiwallet.ui.history_page import HistoryPage, RefreshHistoryDialog
 from guiwallet.ui.pages import ReceivePage, SendPage, SettingsPage, WalletPage
+from guiwallet.ui.quantum import (
+    CHECKING,
+    COMPOUNDS,
+    KEYS,
+    MOVING,
+    NEW_ADDRESS,
+    STOP,
+    SYNC,
+    CONTINUE_CHOICE,
+    TURN_ON_CHOICE,
+    MoveDialog,
+    NotYetQuantumDialog,
+    SureOrdinaryDialog,
+    TurnOnDialog,
+    unchecked_text,
+)
+from guiwallet.ui.quantum import START as START_STEP
 from guiwallet.ui.send_dialog import SendDialog
 from guiwallet.ui.setup_wizard import CONNECT, SAVED, START, STARTED, SetupWizard
 from guiwallet.ui.theme import AMBER, GREEN, RED, app_icon
@@ -161,6 +198,9 @@ NODE_PING_SECONDS = 30  # The node in use is timed this often, for the status co
 NODE_FAILURES_BEFORE_SWITCH = 3  # Missed pings in a row before the app moves to another node.
 BANNER_SECONDS = 8
 NOT_RUNNING_MESSAGE = "htnwallet isn't running. Press Start to run it."
+LOADING_MESSAGE = "Loading your wallet... A wallet with many coins can take a minute."
+STARTING_MESSAGE = "Starting htnwallet... This takes a few seconds."
+CHECKING_MESSAGE = "Looking for htnwallet..."
 SENDING_MESSAGE = "A send is in progress. Please wait a few seconds for it to finish."
 # While Transaction History is on screen, new transactions are read on opening it and then this often.
 HISTORY_REFRESH_SECONDS = 60
@@ -216,6 +256,8 @@ class CloseDialog(QDialog):
 
 
 class MainWindow(QMainWindow):
+    move_steps = Signal(object, str)  # The Move window and the step it's reached, from the worker thread.
+
     def __init__(self, settings: Settings) -> None:
         super().__init__()
         self.settings = settings
@@ -260,6 +302,13 @@ class MainWindow(QMainWindow):
         self.updates_checked_at: datetime | None = None
         # The htnwallet version seen last, kept while it's stopped so HTND can still be compared.
         self.htnd_version: str | None = None
+        self.converted = False  # The wallet file has its quantum-safe keys.
+        self.quantum_addresses: list[str] = []  # Its quantum-safe receiving addresses, oldest first.
+        # Turn on quantum-safe addresses: set while it runs, so nothing else starts or stops htnwallet.
+        self.turning_on = False
+        self.turn_on_dialog: TurnOnDialog | None = None
+        self.turn_on_error: TurnOnError | None = None  # Why adding the keys failed, once htnwallet is back.
+        self.turn_on_backup: Path | None = None  # The copy of the old wallet file Turn on kept.
         # Goes up whenever the user presses Start or Stop. A check that began before that is
         # out of date when it finishes, so its result is ignored.
         self.generation = 0
@@ -278,20 +327,26 @@ class MainWindow(QMainWindow):
         self.resize(1000, 698)
 
         self.labels = load_labels()  # The user's names for addresses; one dict shared by every page.
+        self.address_view = load_view()  # Which addresses to show: Manage addresses.
+        self.ordinary_addresses: list[str] = []  # What plain show-addresses lists.
         self.wallet_page = WalletPage()
         self.wallet_page.labels = self.labels
         self.wallet_page.compound_clicked.connect(self._compound_clicked)
         self.wallet_page.add_address_clicked.connect(self._add_address_clicked)
+        self.wallet_page.manage_clicked.connect(self._manage_clicked)
         self.wallet_page.label_changed.connect(self._label_changed)
+        self.wallet_page.quantum.turn_on_clicked.connect(self._turn_on_clicked)
+        self.wallet_page.quantum.move_clicked.connect(self._move_clicked)
+        self.wallet_page.quantum.updates_clicked.connect(lambda: self.navigation.button(5).click())
         self.receive_page = ReceivePage(settings.network)
+        self.receive_page.add_address_clicked.connect(self._add_address_clicked)
         self.settings_page = SettingsPage(settings)
         self.settings_page.saved.connect(self._settings_saved)
         self.settings_page.wizard_requested.connect(self._open_wizard)
         self.send_page = SendPage(settings.network)
         self.send_page.labels = self.labels
         self.send_page.review_requested.connect(self._review_send)
-        self.send_page.stop_compound_requested.connect(self._compound_clicked)
-        self.send_page.wallet_page_requested.connect(lambda: self.navigation.button(0).click())
+        self.send_page.stop_compounds_requested.connect(self._send_stop_compounds)
         self.history_page = HistoryPage()
         self.history_page.labels = self.labels
         self.history_page.address_changed.connect(self._history_address_changed)
@@ -351,6 +406,9 @@ class MainWindow(QMainWindow):
         self.check_timer.timeout.connect(self._check)
         self.start_timer = QTimer(self, singleShot=True, interval=1000)
         self.start_timer.timeout.connect(self._check_starting_daemon)
+        self.turn_on_timer = QTimer(self, interval=300)  # Follows htnwallet starting again after Turn on.
+        self.turn_on_timer.timeout.connect(self._turn_on_watch)
+        self.move_steps.connect(lambda dialog, key: dialog.step(key))
         self.wait_timer = QTimer(self, interval=200)
         self.wait_timer.timeout.connect(self._wait_tick)
         # Runs even while the window is hidden, so an auto-compound that stops by itself is noticed.
@@ -372,6 +430,8 @@ class MainWindow(QMainWindow):
 
         self._show_not_running("htnwallet not running")
         self.state = State.CHECKING
+        self.wallet_page.show_message(CHECKING_MESSAGE)  # Not "isn't running": it may well be, and the read is slow.
+        self.receive_page.show_message(CHECKING_MESSAGE)
         self._update_status("Checking for htnwallet…", AMBER, self.settings.daemon_address, "Start", False)
         self.check_timer.start()
 
@@ -557,6 +617,7 @@ class MainWindow(QMainWindow):
         self.checking = True
         generation = self.generation
         context = wallet_context(self.settings)
+        keys_file = wallet_file(self.settings)
         port = self.settings.daemon_port
         previous_coins = self.wallet_page.snapshot.coins if self.wallet_page.snapshot else None
         # Anything not known yet is fetched straight away, whatever the count says.
@@ -577,13 +638,54 @@ class MainWindow(QMainWindow):
             if snapshot.coins is None and previous_coins is not None:
                 snapshot = WalletSnapshot(snapshot.balance, previous_coins)
             addresses = read_receive_addresses(tool, context, port) if include_details else None
-            return version, snapshot, addresses
+            quantum = None  # The quantum-safe receiving addresses, oldest first, once the wallet has the keys.
+            if include_details and wallet_kind(keys_file) is WalletKind.READY and htnwallet_supports(version):
+                quantum = read_quantum_addresses(tool, context, port)
+            return version, snapshot, addresses, quantum
 
         run_in_background(
             work,
             lambda result: self._check_finished(generation, result),
             lambda error: self._check_failed(generation, error),
         )
+
+    def _show_wallet(self, snapshot: WalletSnapshot) -> None:
+        """Put the wallet on the Wallet, Send and Receive pages, leaving out what Manage addresses hides."""
+        balance, view = snapshot.balance, self.address_view
+        everything = listed_addresses(balance, self.receive_addresses, self.quantum_addresses, self.converted)
+        hidden = hidden_among(view, everything, balance, self.converted)
+        offered = [address for address in self.receive_addresses if address not in hidden]
+        self.receive_page.show_addresses(offered, all_hidden=bool(self.receive_addresses) and not offered)
+        self.send_page.set_hidden(hidden)
+        self.send_page.set_receive_addresses(self.receive_addresses)
+        self.wallet_page.hidden = hidden
+        self.wallet_page.include_hidden = view.include_hidden
+        self.wallet_page.extra_addresses = self.receive_addresses  # So a new, empty address is listed too.
+        self.wallet_page.show_snapshot(snapshot)
+        self.send_page.coin_counts = snapshot.coins.by_address if snapshot.coins else None
+        self.send_page.show_balance(balance)
+        counted = balance if view.include_hidden else without(balance, hidden)
+        self.current_total = counted.available + counted.pending
+        self._show_current_total()
+
+    def _manage_clicked(self) -> None:
+        snapshot = self.wallet_page.snapshot
+        if snapshot is None:
+            return
+        dialog = ManageAddressesDialog(
+            self, list(self.wallet_page.all_addresses), snapshot.balance, self.labels, self.address_view,
+            self.converted, self.settings.hide_balances,
+        )
+        self._exec_blurred(dialog)
+        if dialog.result_view is None:
+            return
+        self.address_view = dialog.result_view
+        try:
+            save_view(self.address_view)
+        except OSError as error:
+            self._show_banner(f"Could not save which addresses to show: {error.strerror}")
+        if self.wallet_page.snapshot is not None:  # htnwallet may have stopped while the window was open.
+            self._show_wallet(self.wallet_page.snapshot)
 
     def _is_current(self, generation: int) -> bool:
         self.checking = False
@@ -598,23 +700,34 @@ class MainWindow(QMainWindow):
             elif self.state is State.CHECKING:
                 self._show_not_running("htnwallet not running")
             return  # Already not running: keep showing the reason, such as a failed start.
-        version, snapshot, addresses = result
+        version, snapshot, addresses, quantum = result
+        if version is not None and not htnwallet_supports(version):
+            self._show_too_old(version)  # Already running, started outside this app.
+            return
         self._show_running(version)
         self.status_text.setText(self._running_text())
         self.status_dot.set_color(GREEN)
-        self.current_total = snapshot.balance.available + snapshot.balance.pending
-        self._show_current_total()
         if addresses is not None:
-            self.receive_page.show_addresses(addresses)
-            self.send_page.set_receive_addresses(addresses)
-            self.receive_addresses = addresses
-        self.wallet_page.extra_addresses = self.receive_addresses  # So a new, empty address is listed too.
-        self.wallet_page.show_snapshot(snapshot)
-        self.send_page.show_balance(snapshot.balance)
+            # Every address index has an ordinary and a quantum-safe form, and htnwallet lists both. Once
+            # the wallet has its quantum-safe keys, the quantum-safe ones are the ones offered.
+            self.converted = quantum is not None
+            self.quantum_addresses = quantum or []
+            for page in (self.wallet_page, self.send_page):
+                page.converted = self.converted
+                page.creation_order = self.quantum_addresses
+            self.ordinary_addresses = addresses
+            offered = addresses
+            if self.converted:  # The quantum-safe ones first, then the older ones.
+                offered = self.quantum_addresses + [a for a in addresses if a not in self.quantum_addresses]
+            self.receive_addresses = offered
+        known = self.ordinary_addresses + self.quantum_addresses + self.receive_addresses
+        snapshot = WalletSnapshot(drop_stray_rows(snapshot.balance, known), snapshot.coins)
+        self._show_wallet(snapshot)
         # History lists every address: those with a balance, then any others the wallet has handed out.
         listed = [entry.address for entry in snapshot.balance.addresses]
         listed += [address for address in self.receive_addresses if address not in listed]
         self.history_page.set_addresses(listed, snapshot.balance)
+        self._show_quantum_banner()
 
     def _check_failed(self, generation: int, error: Exception) -> None:
         if not self._is_current(generation):
@@ -646,12 +759,28 @@ class MainWindow(QMainWindow):
         if self.state is not State.RUNNING:
             self.state = State.RUNNING
             self.check_count = 1
+            if self.wallet_page.snapshot is None:  # Until the first reading, "isn't running" would be wrong.
+                self.wallet_page.show_message(LOADING_MESSAGE)
+                self.receive_page.show_message(LOADING_MESSAGE)
             if not self.started_by_app:
                 detail = f" (version {version})" if version else ""
                 self._show_banner(f"htnwallet is already running{detail}, so the app is using it.")
                 self._look_up_node()
         self._update_status(self._running_text(), GREEN, self.settings.daemon_address, "Stop", True)
         self.settings_page.set_htnwallet_running(True)
+
+    def _show_starting(self) -> None:
+        """While htnwallet starts, say so on the pages that would otherwise still say it isn't running."""
+        if self.wallet_page.snapshot is None:
+            self.wallet_page.show_message(STARTING_MESSAGE)
+            self.receive_page.show_message(STARTING_MESSAGE)
+
+    def _show_too_old(self, version: str) -> None:
+        """htnwallet is older than this app needs: it isn't started, or isn't used if it's already running."""
+        shown = plain_version(version) or version
+        self._show_not_running(f"htnwallet {shown} is too old")
+        self.wallet_page.show_message(f"htnwallet {shown} is too old for this app. Update HTND, then press Start.")
+        self.wallet_page.quantum.show_too_old(version)
 
     def _show_not_running(self, reason: str, tools_found: bool = True) -> None:
         self.state = State.NOT_RUNNING
@@ -667,6 +796,7 @@ class MainWindow(QMainWindow):
         self._update_status(reason, RED, self.settings.daemon_address, "Start", tools_found)
         self.settings_page.set_htnwallet_running(False)
         self._clear_figures(NOT_RUNNING_MESSAGE)
+        self.wallet_page.quantum.show_banner(None)
 
     def _update_status(self, text: str, color: str, detail: str, button: str, enabled: bool) -> None:
         self.status_text.setText(text)
@@ -830,6 +960,8 @@ class MainWindow(QMainWindow):
     # ----- Start and Stop -----
 
     def _start_stop_clicked(self) -> None:
+        if self.turning_on:
+            return  # Turn on quantum-safe addresses stops and starts htnwallet itself.
         self._cancel_waiting_send()
         if self.sending:
             self._show_banner(SENDING_MESSAGE)
@@ -852,12 +984,17 @@ class MainWindow(QMainWindow):
         except ToolError as error:
             self._show_not_running(str(error))
             return
+        version = installed_version(tool)
+        if version is not None and not htnwallet_supports(version):
+            self._show_too_old(version)  # Not started: this app needs quantum-safe addresses to work.
+            return
         if not is_official(self.settings.node_address):
             self._start_on(tool, self.settings.node_address, None)
             return
         generation = self.generation
         self.starting_process = None
         self.state = State.STARTING
+        self._show_starting()
         self._update_status("Finding the fastest node…", AMBER, OFFICIAL_RPC, "Cancel", True)
         self.settings_page.set_htnwallet_running(True)
         run_in_background(
@@ -889,6 +1026,7 @@ class MainWindow(QMainWindow):
         self.starting_node = node
         self.starting_since = time.monotonic()
         self.state = State.STARTING
+        self._show_starting()
         # htnwallet can keep retrying a node it can't reach, so starting can always be cancelled.
         self._update_status("Starting htnwallet…", AMBER, OFFICIAL_RPC if node else node_address, "Cancel", True)
         self.settings_page.set_htnwallet_running(True)
@@ -1001,8 +1139,10 @@ class MainWindow(QMainWindow):
             self.send_page.show_error(str(error))
             return
         context = wallet_context(self.settings)
+        details = self.send_page.send_all_details() if request.send_all else None
         dialog = SendDialog(
-            self, request, command_preview(tool.name, request, context), show_debug=self.settings.show_debug
+            self, request, command_preview(tool.name, request, context), show_debug=self.settings.show_debug,
+            details=details,
         )
         dialog.send_requested.connect(lambda password: self._send(dialog, tool, request, password))
         dialog.cancel_requested.connect(self._cancel_waiting_send)
@@ -1024,6 +1164,9 @@ class MainWindow(QMainWindow):
             arguments = request.arguments(wallet_context(self.settings), password)
         except ValueError as error:
             dialog.show_outcome(SendOutcome(SendResult.NOT_SENT, str(error)))
+            return
+        if self.send_page.compounds:  # The page keeps Review off, but one may have started since.
+            dialog.show_outcome(SendOutcome(SendResult.NOT_SENT, "Auto-compound is running. Stop it, then send."))
             return
         self.waiting_send = (dialog, tool, request, arguments)
         self.wait_deadline = time.monotonic() + SEND_DELAY_SECONDS
@@ -1058,6 +1201,9 @@ class MainWindow(QMainWindow):
         dialog.show_cancelled()
 
     def _run_send(self, dialog: SendDialog, tool: Path, request: SendRequest, arguments: list[str]) -> None:
+        if self.send_page.compounds:  # Started during the wait: nothing has run yet, so nothing is sent.
+            dialog.show_outcome(SendOutcome(SendResult.NOT_SENT, "Auto-compound is running. Stop it, then send."))
+            return
         try:
             record_send_started(send_journal_path(settings_path()), request)
         except OSError:
@@ -1067,8 +1213,17 @@ class MainWindow(QMainWindow):
         self.sending = True
         self.start_stop_button.setEnabled(False)
         dialog.show_sending()
+        def send() -> SendOutcome:
+            try:
+                running = find_compounds()  # A fresh look: the page's list can be a few seconds old.
+            except Exception:
+                return SendOutcome(SendResult.NOT_SENT, "The app couldn't check for an auto-compound, so nothing was sent.")
+            if running:
+                return SendOutcome(SendResult.NOT_SENT, "Auto-compound is running. Stop it, then send.")
+            return run_send(tool, arguments)
+
         run_in_background(
-            lambda: run_send(tool, arguments),
+            send,
             lambda outcome: self._send_finished(dialog, self._blame_compound(outcome, request)),
             lambda error: self._send_failed(dialog, error),
         )
@@ -1099,9 +1254,27 @@ class MainWindow(QMainWindow):
 
     def _blame_compound(self, outcome: SendOutcome, request: SendRequest) -> SendOutcome:
         """A send short of spendable coins, while an auto-compound moves them, says so."""
-        if not self.send_page.send_may_hit_compound(request.from_address):
+        if not self.send_page.compounds:
             return outcome
         return blame_compound(outcome, any_address=request.from_address is None)
+
+    def _send_stop_compounds(self) -> None:
+        """The Send page's button: stop every auto-compound, so that the send can be reviewed."""
+        button = self.send_page.notice_button
+        button.setEnabled(False)
+        button.setText("Stopping…")
+
+        def reset() -> None:
+            button.setEnabled(True)
+            button.setText("Stop auto-compound")
+
+        def failed(error: Exception) -> None:
+            reset()
+            self._show_banner(
+                str(error) if isinstance(error, CompoundError) else "Could not stop the auto-compound."
+            )
+
+        self._stop_every_compound(reset, failed)
 
     def _report_interrupted_send(self) -> None:
         journal = send_journal_path(settings_path())
@@ -1166,7 +1339,7 @@ class MainWindow(QMainWindow):
         except ToolError as error:
             self._show_banner(str(error))
             return
-        dialog = StartCompoundDialog(self, address, list(self.wallet_page.rows))
+        dialog = StartCompoundDialog(self, address)
         context = wallet_context(self.settings)
 
         def start(to_address: str, seconds: int, password: str) -> None:
@@ -1211,6 +1384,319 @@ class MainWindow(QMainWindow):
         dialog.busy = False
         dialog.accept()
         self._scan_compounds()
+
+    # ----- Quantum-safe addresses -----
+
+    def _show_quantum_banner(self) -> None:
+        """The Wallet page's banner, from the running htnwallet's version and what the wallet file holds."""
+        if self.state is not State.RUNNING or self.turning_on:
+            self.wallet_page.quantum.show_banner(None)
+            return
+        kind = wallet_kind(wallet_file(self.settings))
+        snapshot = self.wallet_page.snapshot
+        balance = snapshot.balance if snapshot is not None else None
+        self.wallet_page.quantum.show_banner(banner_for(self.daemon_version, kind, balance), self.daemon_version)
+
+    def _turn_on_clicked(self) -> None:
+        if self.sending or self.waiting_send is not None:
+            self._show_banner(SENDING_MESSAGE)
+            return
+        if self.state is not State.RUNNING:
+            self._show_banner("htnwallet isn't running. Press Start first.")
+            return
+        try:
+            tool = find_tool(Tool.HTNWALLET, tool_folders(self.settings))
+        except ToolError as error:
+            self._show_banner(str(error))
+            return
+        snapshot = self.wallet_page.snapshot
+        has_coins = snapshot is None or (snapshot.balance.available + snapshot.balance.pending) > 0
+        dialog = TurnOnDialog(
+            self, len(self.wallet_page.compounds), outside=not self.started_by_app, has_coins=has_coins
+        )
+        dialog.turn_on_requested.connect(lambda password: self._turn_on(dialog, tool, password))
+        self.turn_on_dialog = dialog
+        self._exec_blurred(dialog)
+        self.turn_on_dialog = None
+        self._show_quantum_banner()
+
+    def _turn_on(self, dialog: TurnOnDialog, tool: Path, password: str) -> None:
+        """Stop every auto-compound, stop htnwallet, add the keys, start htnwallet again, wait for it to sync.
+
+        Auto-compounds are stopped first, the app's own and any started elsewhere, and left stopped (the
+        user's choice). htnwallet has to be stopped because it locks the wallet file while it runs.
+        """
+        if self.sending or self.waiting_send is not None or self.state is not State.RUNNING:
+            dialog.back_with_error("htnwallet is busy or not running. Try again in a moment.")
+            return
+        if not self.started_by_app:
+            dialog.back_with_error("htnwallet was started outside this app, so the app can't restart it.")
+            return
+        try:
+            validate_password(password)  # Before anything is stopped: htnwallet couldn't take it as typed.
+        except InvalidInput as error:
+            dialog.back_with_error(str(error))
+            return
+        dialog.start_work()
+        self.turning_on = True
+        self.turn_on_error = None
+        self.turn_on_backup = None
+        self.generation += 1  # A check already under way is out of date.
+        self.state = State.STARTING  # Holds off the regular checks, Start and Stop, and node switching.
+        self._clear_figures("Turning on quantum-safe addresses…")
+        self._update_status("Turning on quantum-safe addresses…", AMBER, self.settings.daemon_address, "Stop", False)
+        self.wallet_page.quantum.show_banner(None)
+
+        dialog.step(COMPOUNDS)
+        self.compounders.stop_all()
+        self._remember_compounds(self.compounders.take_compound_ids())
+
+        def stop_outside() -> None:
+            # A fresh look, so one started since the last scan is stopped too.
+            for compound in find_compounds():
+                stop_outside_compound(compound)
+
+        run_in_background(
+            stop_outside,
+            lambda _result: self._turn_on_stop_daemon(dialog, tool, password),
+            lambda error: self._turn_on_abandon(
+                dialog,
+                (str(error) if isinstance(error, CompoundError) else "Could not stop the auto-compound.")
+                + " Nothing else was changed.",
+            ),
+        )
+
+    def _turn_on_stop_daemon(self, dialog: TurnOnDialog, tool: Path, password: str) -> None:
+        self._scan_compounds()
+        dialog.step(STOP)
+        port = self.settings.daemon_port
+        run_in_background(
+            lambda: close_daemon(port),
+            lambda _result: self._turn_on_add_keys(dialog, tool, password),
+            lambda error: self._turn_on_abandon(
+                dialog, (str(error) if isinstance(error, DaemonError) else "Could not stop htnwallet.")
+                + " Nothing else was changed.",
+            ),
+        )
+
+    def _turn_on_add_keys(self, dialog: TurnOnDialog, tool: Path, password: str) -> None:
+        dialog.step(KEYS)
+        network, keys_file = self.settings.network, wallet_file(self.settings)
+
+        def failed(error: Exception) -> None:
+            self.turn_on_error = error if isinstance(error, TurnOnError) else TurnOnError(
+                "htnwallet couldn't add the quantum-safe keys."
+            )
+            self._turn_on_start_again(dialog)
+
+        def added(backup: Path) -> None:
+            self.turn_on_backup = backup
+            self._turn_on_start_again(dialog)
+
+        count = dialog.large_count  # Only once htnwallet has refused the default run as too big.
+        run_in_background(lambda: turn_on(tool, network, keys_file, password, count), added, failed)
+
+    def _turn_on_start_again(self, dialog: TurnOnDialog) -> None:
+        """htnwallet starts the usual way, on the node in Settings; _turn_on_watch follows it."""
+        if self.turn_on_error is None:
+            dialog.step(START_STEP)
+        self.state = State.NOT_RUNNING
+        self._start()
+        self.turn_on_timer.start()
+
+    def _turn_on_watch(self) -> None:
+        dialog, error = self.turn_on_dialog, self.turn_on_error
+        if self.state is State.STARTING:
+            return
+        if self.state is State.RUNNING and error is None:
+            if dialog is not None and dialog.current != SYNC:
+                dialog.step(SYNC)
+            if self.current_total is None:
+                return  # Still syncing: the wallet can't be read yet.
+        self.turn_on_timer.stop()
+        self.turning_on = False
+        started = self.state is State.RUNNING
+        reason = self.status_text.text()
+        if dialog is not None:
+            if error is not None:
+                again = (
+                    "htnwallet is running again." if started
+                    else f"htnwallet didn't start again ({reason}). Press Start."
+                )
+                stopped = " Auto-compound is still stopped." if dialog.compounds else ""  # It was stopped first.
+                if isinstance(error, LargeWalletError) and started:
+                    dialog.ask_again_large(error)
+                elif isinstance(error, WrongPassword):
+                    dialog.back_with_error(f"{error} Nothing was changed, and {again[0].lower()}{again[1:]}{stopped}")
+                else:
+                    dialog.back_with_error(f"{error} {again}{stopped}")
+            elif started:
+                dialog.finish(self.turn_on_backup)
+            else:
+                dialog.failed_after_keys(
+                    f"The quantum-safe keys were added, but htnwallet didn't start again ({reason}). Press Start."
+                )
+        self._show_quantum_banner()
+
+    def _turn_on_abandon(self, dialog: TurnOnDialog, message: str) -> None:
+        """Stopping something failed before the wallet file was touched: go back to how things are."""
+        self.turning_on = False
+        self.state = State.CHECKING
+        self.checking = False
+        self._check()
+        dialog.back_with_error(message)
+
+
+    # ----- Move coins -----
+
+    def _stop_every_compound(self, done, failed) -> None:
+        """Stop the app's own auto-compounds and any started elsewhere, then call `done` (or `failed`)."""
+        self.compounders.stop_all()
+        self._remember_compounds(self.compounders.take_compound_ids())
+
+        def stop_outside() -> None:
+            for compound in find_compounds():  # A fresh look, so one started since the last scan is stopped too.
+                stop_outside_compound(compound)
+
+        def finished(_result) -> None:
+            self._scan_compounds()
+            done()
+
+        run_in_background(stop_outside, finished, failed)
+
+    def _move_clicked(self) -> None:
+        if self.sending or self.waiting_send is not None:
+            self._show_banner(SENDING_MESSAGE)
+            return
+        if self.state is not State.RUNNING or self.wallet_page.snapshot is None:
+            self._show_banner("htnwallet isn't running. Press Start first.")
+            return
+        try:
+            tool = find_tool(Tool.HTNWALLET, tool_folders(self.settings))
+        except ToolError as error:
+            self._show_banner(str(error))
+            return
+        snapshot = self.wallet_page.snapshot
+        plan = plan_move(snapshot.balance, snapshot.coins)
+        count = len(self.send_page.compounding_addresses())
+        running = len(self.wallet_page.compounds)
+        dialog = MoveDialog(self, plan, list(self.quantum_addresses), self.labels, running, count)
+        dialog.move_requested.connect(lambda password, target: self._move(dialog, tool, plan, password, target))
+
+        def stop() -> None:
+            self._stop_every_compound(
+                dialog.compounds_stopped,
+                lambda error: dialog.stop_failed(
+                    str(error) if isinstance(error, CompoundError) else "Could not stop the auto-compound."
+                ),
+            )
+
+        dialog.stop_compounds_requested.connect(stop)
+        self._exec_blurred(dialog)
+        self._show_quantum_banner()
+
+    def _move(self, dialog: MoveDialog, tool: Path, plan, password: str, target: str | None) -> None:
+        """Make a quantum-safe address if asked, send everything on the older addresses to it, check the result.
+
+        Nothing is sent while an auto-compound runs: it's looked for again here, since one may have started
+        after the window opened.
+        """
+        if self.sending or self.waiting_send is not None or self.state is not State.RUNNING:
+            dialog.back_with_error("htnwallet is busy or not running. Try again in a moment.")
+            return
+        snapshot = self.wallet_page.snapshot
+        if snapshot is not None:
+            # What the wallet holds now, not what it held when the window opened: a retry may be minutes later.
+            plan = plan_move(snapshot.balance, snapshot.coins)
+            dialog.set_plan(plan)
+        if not plan.can_move:
+            dialog.back_with_error("There's nothing on older addresses that can be moved right now.")
+            return
+        dialog.start_work(new_address=target is None and dialog.made_address is None)
+        self.sending = True  # Holds off the regular checks: the send has the daemon to itself.
+        self.start_stop_button.setEnabled(False)
+        context = wallet_context(self.settings)
+        port = self.settings.daemon_port
+        journal = send_journal_path(settings_path())
+
+        def finished(
+            error_text: str | None = None,
+            found: bool = False,
+            outcome: MoveOutcome | None = None,
+            target: str | None = None,
+            left: Decimal = Decimal(0),
+            unchecked: bool = False,
+        ) -> None:
+            self.sending = False
+            self.start_stop_button.setEnabled(self.state in (State.RUNNING, State.NOT_RUNNING))
+            if error_text is not None:
+                dialog.back_with_error(error_text)
+            elif found:
+                dialog.compounds_found(1)
+                dialog.back_with_error("An auto-compound is running. Stop it first, then move the coins.")
+            elif outcome is not None and not outcome.complete:
+                if outcome.batches_done == 0 and not outcome.unsure:
+                    message = outcome.message or "htnwallet couldn't move the coins."
+                    if "nothing" not in message.lower():
+                        message += " Nothing was moved."  # So a wrong password reads as safe, which it is.
+                    dialog.back_with_error(message)
+                else:
+                    sent = f"{outcome.batches_done} of {outcome.batches_total} sends went through. "
+                    dialog.stopped_part_way(sent + outcome.message, outcome.batches_done, outcome.batches_total)
+            elif outcome is not None and unchecked:
+                dialog.stopped_part_way(
+                    unchecked_text(outcome.batches_total), outcome.batches_done, outcome.batches_total
+                )
+            elif outcome is not None and target is not None:
+                dialog.finish(target, len(outcome.transaction_ids), left)
+            self._refresh_everything()
+
+        def work() -> dict:
+            if find_compounds():
+                return {"found": True}
+            address = target or dialog.made_address
+            if address is None:
+                dialog_step(NEW_ADDRESS)
+                address = create_address(tool, context, port, quantum=True)
+                if not is_quantum(address):
+                    return {"error_text": "htnwallet didn't make a quantum-safe address, so nothing was sent."}
+                # Kept for a retry: a wrong password or another failure must not use up another of the keys.
+                dialog.made_address = address
+            elif not is_quantum(address):
+                return {"error_text": "That isn't a quantum-safe address, so nothing was sent."}
+            dialog_step(MOVING)
+            outcome = move_coins(tool, context, password, address, plan, journal)
+            result = {"outcome": outcome, "target": address, "left": Decimal(0)}
+            if not outcome.complete:
+                return result
+            dialog_step(CHECKING)
+            # The daemon takes a few seconds to see the coins leave: look until the older addresses are empty.
+            deadline = time.monotonic() + 40
+            while True:
+                try:
+                    balance = read_wallet(tool, context, port, include_coins=False).balance
+                except Exception:  # The sends have gone through: a failed look mustn't read as a failed move.
+                    if time.monotonic() > deadline:
+                        result["unchecked"] = True
+                        return result
+                else:
+                    spendable, pending = older_totals(balance)
+                    result["left"] = pending + spendable
+                    if spendable == 0 or time.monotonic() > deadline:
+                        return result
+                time.sleep(3)
+
+        def dialog_step(key: str) -> None:
+            self.move_steps.emit(dialog, key)  # From the worker thread to the window's.
+
+        run_in_background(
+            work,
+            lambda result: finished(**result),
+            lambda error: finished(
+                error_text=str(error) if isinstance(error, (DaemonError, ToolError, ValueError))
+                else "Something went wrong in the app while moving the coins. Check your balance before trying again."
+            ),
+        )
 
     # ----- Transaction History -----
 
@@ -1369,7 +1855,26 @@ class MainWindow(QMainWindow):
         if self.state is not State.RUNNING:
             self._show_banner("Start htnwallet first: it makes the new address.")
             return
-        dialog = AddAddressDialog(self)
+        offered_ordinary = False
+        if not self.converted and wallet_kind(wallet_file(self.settings)) is WalletKind.NEEDS_KEYS:
+            # The wallet could be quantum-safe and isn't: say so, and ask twice before making an ordinary one.
+            first = NotYetQuantumDialog(self)
+            self._exec_blurred(first)
+            if first.choice == TURN_ON_CHOICE:
+                self._turn_on_clicked()
+                return
+            if first.choice != CONTINUE_CHOICE:
+                return
+            second = SureOrdinaryDialog(self)
+            self._exec_blurred(second)
+            if second.choice == TURN_ON_CHOICE:
+                self._turn_on_clicked()
+                return
+            if second.choice != CONTINUE_CHOICE:
+                return
+            offered_ordinary = True
+        quantum = self.converted
+        dialog = AddAddressDialog(self, quantum=quantum, offered_ordinary=offered_ordinary)
 
         def add(name: str) -> None:
             try:
@@ -1380,7 +1885,7 @@ class MainWindow(QMainWindow):
             context = wallet_context(self.settings)
             port = self.settings.daemon_port
             run_in_background(
-                lambda: create_address(tool, context, port),
+                lambda: create_address(tool, context, port, quantum=quantum),
                 lambda address: self._address_added(dialog, address, name),
                 lambda error: dialog.show_error(
                     str(error) if isinstance(error, (DaemonError, ToolError)) else "htnwallet couldn't make an address"

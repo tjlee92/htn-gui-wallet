@@ -260,6 +260,10 @@ QLabel#note {
     background: #16223A; border: 1px solid #31456B; border-radius: 8px; padding: 9px 12px;
     color: #DCE6FA; font-size: 12px;
 }
+QLabel#quantumTitle { color: #8BE83B; font-weight: 600; font-size: 13px; }
+QFrame#quantumNote { background: #16223A; border: 1px solid #31456B; border-radius: 8px; }
+QFrame#quantumNote QLabel { background: transparent; border: none; color: #DCE6FA; font-size: 13px; }
+QFrame#quantumNote QLabel#quantumTitle { color: #8BE83B; font-weight: 600; }
 QLabel#ok { color: #8BE83A; font-size: 12px; }
 QLabel#hint { color: #6F7A92; font-size: 11px; }
 QLabel#addressLabel { color: #8D98B0; font-size: 12px; }
@@ -293,6 +297,19 @@ QPushButton#githubPill:hover { background: #32383F; }
 QPushButton#discordPill { background: #5865F2; border: 1px solid #5865F2; }
 QPushButton#discordPill:hover { background: #4752C4; border-color: #4752C4; }
 QToolTip { background: #121A2E; color: #E7ECF5; border: 1px solid #2C3857; padding: 4px 6px; font-size: 12px; }
+QFileDialog QAbstractItemView {
+    background: #121A2E; alternate-background-color: #121A2E; color: #E7ECF5; border: 1px solid #212B44;
+    selection-background-color: #1C2A47; selection-color: #E7ECF5; outline: none;
+}
+QFileDialog QAbstractItemView::item:disabled { color: #5C6680; }
+QFileDialog QHeaderView::section {
+    background: #0E1526; color: #AEB8CC; border: none; border-right: 1px solid #212B44; padding: 5px 8px;
+}
+QFileDialog QToolButton { background: transparent; border: 1px solid transparent; border-radius: 6px; padding: 4px; }
+QFileDialog QToolButton:hover, QFileDialog QToolButton:checked { background: #1C2A47; }
+QFileDialog QScrollBar:horizontal { background: transparent; height: 8px; }
+QFileDialog QScrollBar::handle:horizontal { background: #2C3857; border-radius: 4px; min-width: 24px; }
+QFileDialog QScrollBar::add-line:horizontal, QFileDialog QScrollBar::sub-line:horizontal { width: 0; }
 """
 
 

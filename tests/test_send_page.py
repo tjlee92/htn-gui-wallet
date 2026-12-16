@@ -8,6 +8,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from guiwallet.core.commands import WalletContext  # noqa: E402
+from guiwallet.core.send import SendAllDetails  # noqa: E402
 from guiwallet.core.wallet import AddressBalance, WalletBalance  # noqa: E402
 from guiwallet.ui.pages import SendPage  # noqa: E402
 from guiwallet.ui.widgets import HIDDEN_AMOUNT  # noqa: E402
@@ -281,66 +282,38 @@ def test_no_notice_without_an_auto_compound(page):
     assert not page.notice_holder.isVisible()
 
 
-def test_sending_from_the_compounding_address_shows_the_notice(page):
+def test_any_auto_compound_shows_the_notice_and_its_button_stops_them_all(page):
     page.show_compounds([compounding(FUNDED)])
     page.other_tab.click()
-    choose(page.source, FUNDED)
     assert page.notice_holder.isVisible()
-    assert page.notice_title.text() == "Auto-compound is running on this address"
+    assert page.notice_title.text() == "Stop auto-compound before sending"
+    assert "one of your addresses" in page.notice_text.text()
     assert page.notice_button.text() == "Stop auto-compound"
     asked = []
-    page.stop_compound_requested.connect(asked.append)
-    page.notice_button.click()
-    assert asked == [FUNDED]
-
-
-def test_send_all_gets_the_firmer_notice(page):
-    page.show_compounds([compounding(FUNDED)])
-    page.other_tab.click()
-    choose(page.source, FUNDED)
-    page.send_all.setChecked(True)
-    assert page.notice_title.text() == "Stop auto-compound before Send all"
-
-
-def test_any_address_points_to_the_wallet_page(page):
-    page.show_compounds([compounding(FUNDED)])
-    page.other_tab.click()
-    assert page.source.currentData() is None
-    assert page.notice_title.text() == "Auto-compound is running on 1 of your addresses"
-    assert page.notice_button.text() == "Show on Wallet page"
-    asked = []
-    page.wallet_page_requested.connect(lambda: asked.append(True))
+    page.stop_compounds_requested.connect(lambda: asked.append(True))
     page.notice_button.click()
     assert asked == [True]
 
 
-def test_another_address_has_no_notice(page):
+def test_the_notice_shows_whichever_address_is_chosen(page):
     page.show_compounds([compounding(FUNDED)])
     page.other_tab.click()
-    choose(page.source, ALSO_FUNDED)
-    assert not page.notice_holder.isVisible()
-
-
-def test_between_my_wallets_follows_the_chosen_from(page):
-    page.show_compounds([compounding(FUNDED)])
+    choose(page.source, ALSO_FUNDED)  # Not the compounding one: still nothing can be sent.
+    assert page.notice_holder.isVisible()
     page.own_tab.click()
-    assert not page.notice_holder.isVisible()  # No From chosen yet.
-    choose(page.own_source, FUNDED)
     assert page.notice_holder.isVisible()
 
 
-def test_a_whole_wallet_compound_covers_every_address(page):
+def test_a_whole_wallet_compound_counts_too(page):
     whole = RunningCompound(pid=1, created=0.0, from_addresses=(), to_address=FUNDED, interval=60)
     page.show_compounds([whole])
     page.other_tab.click()
-    choose(page.source, ALSO_FUNDED)
     assert page.notice_holder.isVisible()
 
 
 def test_the_notice_goes_when_the_compound_stops_and_with_clear(page):
     page.show_compounds([compounding(FUNDED)])
     page.other_tab.click()
-    choose(page.source, FUNDED)
     page.show_compounds([])
     assert not page.notice_holder.isVisible()
     page.show_compounds([compounding(FUNDED)])
@@ -349,11 +322,54 @@ def test_the_notice_goes_when_the_compound_stops_and_with_clear(page):
     assert not page.notice_holder.isVisible()
 
 
-def test_the_notice_never_stops_review(page):
+def test_review_stays_off_while_an_auto_compound_runs(page):
     page.show_compounds([compounding(ALSO_FUNDED)])
     page.own_tab.click()
     choose(page.own_source, ALSO_FUNDED)
     choose(page.own_target, FUNDED)
     page.amount.setText("5")
     assert page.notice_holder.isVisible()
+    assert not page.review.isEnabled()
+    assert reviewed(page) == []
+    page.show_compounds([])  # Stopped: the same form can be reviewed.
+    assert page.review.isEnabled()
     assert len(reviewed(page)) == 1
+
+
+def test_send_all_details_give_the_figure_and_the_hidden_part(page):
+    assert page.send_all_details() == SendAllDetails()  # Not a Send all.
+    page.other_tab.click()
+    page.send_all.click()
+    assert page.send_all_details() == SendAllDetails("812.5 HTN", None, None, None)  # No coin counts yet.
+    page.set_hidden({ALSO_FUNDED})
+    page.show_balance(BALANCE)
+    details = page.send_all_details()
+    assert details.amount == "812.5 HTN"
+    assert details.hidden == "12.5 HTN of this amount is on addresses you've hidden."
+    choose(page.source, FUNDED)  # One address chosen: its own figure, and no hidden coins in it.
+    assert page.send_all_details() == SendAllDetails("800 HTN", None, None, None)
+
+
+def test_send_all_details_say_the_whole_fee_and_what_arrives(page):
+    page.other_tab.click()
+    page.send_all.click()
+    page.coin_counts = {FUNDED: 138, ALSO_FUNDED: 2}
+    details = page.send_all_details()
+    assert details.fee == "About 0.014 HTN: 0.0001 HTN for each of the 140 coins spent"
+    assert details.receives == "About 812.486 HTN"
+    choose(page.source, FUNDED)  # One address: only its own coins.
+    details = page.send_all_details()
+    assert details.fee == "About 0.0138 HTN: 0.0001 HTN for each of the 138 coins spent"
+    assert details.receives == "About 799.9862 HTN"
+
+
+def test_send_all_details_keep_balances_hidden(page):
+    page.other_tab.click()
+    page.send_all.click()
+    page.set_hidden({ALSO_FUNDED})
+    page.show_balance(BALANCE)
+    page.coin_counts = {FUNDED: 138, ALSO_FUNDED: 2}
+    page.set_balances_hidden(True)
+    details = page.send_all_details()
+    assert details.amount is None and details.receives is None  # Nothing that gives the balance away.
+    assert details.fee and details.hidden == "Some of this amount is on addresses you've hidden."

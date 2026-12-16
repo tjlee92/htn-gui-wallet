@@ -21,12 +21,13 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from guiwallet.core.address_view import AddressView, hidden_note, hidden_spendable, without
 from guiwallet.core.labels import MAX_LABEL_LENGTH
 
 from guiwallet.core.compound import RunningCompound
 from guiwallet.core.daemon import WalletSnapshot
 from guiwallet.core.nodes import OFFICIAL_RPC, is_official
-from guiwallet.core.send import SendRequest
+from guiwallet.core.send import SendAllDetails, SendRequest
 from guiwallet.core.settings import Settings, default_keys_file, save_settings
 from guiwallet.core.tools import sending_switched_off
 from guiwallet.core.validation import (
@@ -39,6 +40,8 @@ from guiwallet.core.validation import (
 )
 from guiwallet.core.wallet import WalletBalance, format_htn, format_htn_cents, format_htn_exact
 from guiwallet.ui import theme
+from guiwallet.core.mldsa import is_quantum, listed_addresses, quantum_first
+from guiwallet.ui.quantum import FEE_PER_COIN, QuantumBanner, ShieldMark, blank_mark, compound_running_text, shield_icon
 from guiwallet.ui.widgets import (
     HIDDEN_AMOUNT,
     ICON_GREEN,
@@ -83,6 +86,7 @@ def _scroll_area(content: QWidget) -> QScrollArea:
 
 
 SEND_TAB_WIDTH = 170  # Both tabs, so that they match.
+NO_ADDRESS_YET_TEXT = "This wallet has no receiving address yet. Make one to receive coins."
 QR_ADDRESS_FONT_SIZES = (13, 12, 11, 10)  # 13 is the theme's size for addresses.
 COLUMN_GAPS = (28, 24, 20, 16, 12, 8)  # The Wallet page's, widest first: narrower only when the table won't fit.
 ALL_SPENDABLE_STYLE = "color: #B5F27A; font-weight: 600; background: #0A0F1C; border-color: #8BE83A;"
@@ -177,6 +181,7 @@ class WalletPage(QWidget):
 
     compound_clicked = Signal(str)  # The address whose auto-compound button was pressed.
     add_address_clicked = Signal()
+    manage_clicked = Signal()
     label_changed = Signal(str, str)  # Address, new label.
 
     def __init__(self) -> None:
@@ -185,6 +190,11 @@ class WalletPage(QWidget):
         self.labels: dict[str, str] = {}  # Shared with the main window, which saves them.
         self.label_editors: dict[str, LabelEditor] = {}
         self.extra_addresses: list[str] = []  # Handed out but holding nothing yet, such as a new one.
+        self.converted = False  # The wallet has its quantum-safe keys: quantum-safe addresses lead the list.
+        self.creation_order: list[str] = []  # Its quantum-safe receiving addresses, oldest first.
+        self.hidden: set[str] = set()  # Left out of the list, as chosen in Manage addresses.
+        self.include_hidden = True  # Whether the figures at the top still count them.
+        self.all_addresses: list[str] = []  # Shown and hidden.
         self.balances_hidden = False
         self.rows: dict[str, tuple[QLabel, QLabel, QLabel]] = {}
         self.compound_buttons: dict[str, QPushButton] = {}
@@ -201,6 +211,8 @@ class WalletPage(QWidget):
         cards.addWidget(self._stat_card("UTXOs", self.coin_count))
         layout.addLayout(cards)
         layout.addSpacing(12)
+        self.quantum = QuantumBanner()  # Hidden until the main window has something to say.
+        layout.addWidget(self.quantum)
 
         panel = card()
         panel_layout = QVBoxLayout(panel)
@@ -221,20 +233,33 @@ class WalletPage(QWidget):
         content_layout.addStretch()
         self.scroll = _scroll_area(content)
         panel_layout.addWidget(self.scroll)
+        self.hidden_line = label("", "muted")
+        self.hidden_line.hide()
+        panel_layout.addWidget(self.hidden_line)
         layout.addWidget(panel, stretch=1)
 
         self._add_column_headings()
-        self.show_message("htnwallet isn't running. Press Start to run it.")
 
         # Beside the title, top right; placed in resizeEvent.
         self.add_button = QPushButton("+  Add new address", self)
         fixed_width(170, self.add_button)
         self.add_button.setToolTip("Make the next receiving address of this wallet")
         self.add_button.clicked.connect(self.add_address_clicked)
+        self.manage_button = QPushButton("Manage addresses", self)
+        self.manage_button.setToolTip("Choose which addresses to show")
+        self.manage_button.clicked.connect(self.manage_clicked)
+        self.manage_button.setEnabled(False)
+        fixed_width(170, self.manage_button, self.add_button)  # Side by side, so the same size.
+        # A button placed by hand gets no height from a layout, and 30 px cuts off letters such as g.
+        height = max(36, self.manage_button.sizeHint().height(), self.add_button.sizeHint().height())
+        for button in (self.manage_button, self.add_button):
+            button.setFixedHeight(height)
+        self.show_message("htnwallet isn't running. Press Start to run it.")
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
         self.add_button.move(self.width() - 32 - self.add_button.width(), 34)
+        self.manage_button.move(self.add_button.x() - 10 - self.manage_button.width(), 34)
         QTimer.singleShot(0, self._fit_columns)  # Once the table has its new width.
 
     def _fit_columns(self) -> None:
@@ -270,6 +295,7 @@ class WalletPage(QWidget):
         self.compound_buttons = {}
         self.label_editors = {}
         row = 2
+        any_quantum = any(is_quantum(address) for address in addresses)
         for address in addresses:
             cell = QWidget()
             cell_column = QVBoxLayout(cell)
@@ -277,6 +303,9 @@ class WalletPage(QWidget):
             cell_column.setSpacing(2)
             cell_layout = QHBoxLayout()
             cell_layout.setSpacing(6)
+            if any_quantum:  # A shield before quantum-safe ones, a blank where older ones would have it.
+                cell_layout.addWidget(ShieldMark() if is_quantum(address) else blank_mark(),
+                                      0, Qt.AlignmentFlag.AlignVCenter)
             text = label(shorten_address(address), "address")
             text.setToolTip(address)
             cell_layout.addWidget(text)
@@ -285,6 +314,8 @@ class WalletPage(QWidget):
             cell_column.addLayout(cell_layout)
             editor = LabelEditor(address, self.labels.get(address, ""))
             editor.changed.connect(self.label_changed)
+            if any_quantum:
+                editor.setContentsMargins(22, 0, 0, 0)  # In line with the address, past the shield's room.
             cell_column.addWidget(editor)
             self.label_editors[address] = editor
             self.table.addWidget(cell, row, 0)
@@ -312,7 +343,7 @@ class WalletPage(QWidget):
 
     def compound_for(self, address: str) -> RunningCompound | None:
         """The auto-compound running for this address, preferring one this app started."""
-        covering = [compound for compound in self.compounds if compound.covers(address, self.rows)]
+        covering = [compound for compound in self.compounds if compound.covers(address, self.all_addresses or list(self.rows))]
         covering.sort(key=lambda compound: not compound.started_here)
         return covering[0] if covering else None
 
@@ -339,6 +370,9 @@ class WalletPage(QWidget):
             value.setText("—")
             value.setToolTip("")
         self._set_addresses([])
+        self.all_addresses = []
+        self.manage_button.setEnabled(False)
+        self.hidden_line.hide()
         self.message.setText(message)
         self.message.show()
 
@@ -350,19 +384,31 @@ class WalletPage(QWidget):
     def show_snapshot(self, snapshot: WalletSnapshot) -> None:
         self.snapshot = snapshot
         balance = snapshot.balance
-        self._show_amount(self.available, balance.available)
-        self._show_amount(self.pending, balance.pending)
+        counted = balance if self.include_hidden else without(balance, self.hidden)
+        self._show_amount(self.available, counted.available)
+        self._show_amount(self.pending, counted.pending)
         if snapshot.coins:
-            self.coin_count.setText(f"{snapshot.coins.total:,}")
+            coins = snapshot.coins.total
+            if not self.include_hidden:
+                coins -= sum(snapshot.coins.by_address.get(address, 0) for address in self.hidden)
+            self.coin_count.setText(f"{coins:,}")
 
         # The numbers change in place, so that nothing moves on screen during a refresh.
-        addresses = [entry.address for entry in balance.addresses]
-        empty = [address for address in self.extra_addresses if address not in addresses]
+        self.all_addresses = listed_addresses(
+            balance, self.extra_addresses, self.creation_order, self.converted
+        )
+        listed = [address for address in self.all_addresses if address not in self.hidden]
+        hidden_count = len(self.all_addresses) - len(listed)
+        self.hidden_line.setText(hidden_note(hidden_count, self.include_hidden))
+        self.hidden_line.setVisible(hidden_count > 0)
+        self.manage_button.setEnabled(bool(self.all_addresses))
+        in_balance = {entry.address for entry in balance.addresses}
+        empty = [address for address in listed if address not in in_balance]
         editing = any(editor.editing() for editor in self.label_editors.values())
-        if addresses + empty != list(self.rows) and not editing:
-            self._set_addresses(addresses + empty)
-        self.message.setText("No funds in this wallet yet.")
-        self.message.setVisible(not addresses and not empty)
+        if listed != list(self.rows) and not editing:
+            self._set_addresses(listed)
+        self.message.setText("No funds in this wallet yet. Press Add new address to make an address to receive coins.")
+        self.message.setVisible(not self.all_addresses)
         for address in empty:
             if address in self.rows:
                 pending, total, utxos = self.rows[address]
@@ -391,7 +437,9 @@ class WalletPage(QWidget):
             theme.set_rich_text(widget, HIDDEN_AMOUNT + unit)
             widget.setToolTip("")
             return
-        theme.set_rich_text(widget, format_htn(amount) + unit)
+        # Whole HTN, rounded down: a little under one would read as nothing, so it says so.
+        figure = "&lt; 1" if 0 < amount < 1 else format_htn(amount)
+        theme.set_rich_text(widget, figure + unit)
         widget.setToolTip(f"{format_htn_exact(amount)} HTN")  # The whole figure, on hover.
 
 
@@ -400,18 +448,22 @@ class SendPage(QWidget):
     confirmation does the rest."""
 
     review_requested = Signal(object)
-    stop_compound_requested = Signal(str)  # The address whose auto-compound the notice offers to stop.
-    wallet_page_requested = Signal()
+    stop_compounds_requested = Signal()  # The notice's button: stop every auto-compound.
 
     def __init__(self, network: str) -> None:
         super().__init__()
         self.network = network
         self.compounds: list[RunningCompound] = []
         self.from_addresses: list[str] = []
+        self.converted = False  # The wallet has its quantum-safe keys: see WalletPage.
+        self.creation_order: list[str] = []
         self.receive_addresses: list[str] = []
         self.labels: dict[str, str] = {}  # Shared with the main window.
         self.spendable: dict[str, Decimal] = {}
         self.total_spendable: Decimal | None = None
+        self.coin_counts: dict[str, int] | None = None  # How many coins each address holds, if known.
+        self.hidden: set[str] = set()  # Not offered in the lists. Their coins can still be sent.
+        self.last_balance: WalletBalance | None = None
         self.balances_hidden = False
         switched_off = sending_switched_off()
         self.switched_off = switched_off
@@ -468,6 +520,12 @@ class SendPage(QWidget):
         self.send_all.setObjectName("sendAll")
         self.send_all.setCheckable(True)
         self.send_all.toggled.connect(self._send_all_toggled)
+        self.send_all.ensurePolished()
+        bold = QFont(self.send_all.font())
+        bold.setWeight(QFont.Weight.DemiBold)
+        wider = QFontMetrics(bold).horizontalAdvance(self.send_all.text())
+        wider -= self.send_all.fontMetrics().horizontalAdvance(self.send_all.text())
+        self.send_all.setMinimumWidth(self.send_all.sizeHint().width() + max(0, wider) + 6)
         amount_row = QHBoxLayout()
         amount_row.addWidget(self.amount)
         amount_row.addWidget(self.send_all)
@@ -487,6 +545,7 @@ class SendPage(QWidget):
         form_layout.addWidget(panel)
         form_layout.addSpacing(14)
         form_layout.addWidget(self._build_compound_notice())
+        form_layout.addWidget(self._build_hidden_notice())
 
         actions = QHBoxLayout()
         hint = "Sending is switched off during the pilot." if switched_off else (
@@ -536,10 +595,82 @@ class SendPage(QWidget):
         self.notice_holder.hide()
         return self.notice_holder
 
+    def _build_hidden_notice(self) -> QWidget:
+        """Says so when Send all would also send coins from addresses the user has hidden."""
+        self.hidden_holder = QWidget()
+        holder_layout = QVBoxLayout(self.hidden_holder)
+        holder_layout.setContentsMargins(0, 0, 0, 14)
+        notice = QFrame()
+        notice.setObjectName("notice")
+        words = QVBoxLayout(notice)
+        words.setContentsMargins(14, 11, 12, 11)
+        words.setSpacing(3)
+        words.addWidget(label("Send all includes hidden addresses", "noticeTitle"))
+        self.hidden_text = label("")
+        self.hidden_text.setWordWrap(True)
+        words.addWidget(self.hidden_text)
+        holder_layout.addWidget(notice)
+        self.hidden_holder.hide()
+        return self.hidden_holder
+
+    def _hidden_included_text(self) -> str | None:
+        """What to say when Send all would also send coins from addresses the user has hidden. None if it won't."""
+        amount = Decimal(0)
+        any_address = not self.own_tab.isChecked() and self.source.currentData() is None
+        if self.send_all.isChecked() and any_address and self.last_balance is not None:
+            amount = hidden_spendable(self.last_balance, self.hidden)
+        if amount <= 0:
+            return None
+        figure = "Some" if self.balances_hidden else f"{format_htn_exact(amount)} HTN"
+        return f"{figure} of this amount is on addresses you've hidden."
+
+    def _show_hidden_notice(self) -> None:
+        text = self._hidden_included_text()
+        if text is None:
+            self.hidden_holder.hide()
+            return
+        self.hidden_text.setText(text)
+        self.hidden_holder.show()
+
+    def _pending_among(self, address: str | None) -> bool:
+        """Whether the coins a Send all would spend (one address's, or the whole wallet's) include pending ones."""
+        if self.last_balance is None:
+            return False
+        if address is None:
+            return self.last_balance.pending > 0
+        return any(entry.address == address and entry.pending > 0 for entry in self.last_balance.addresses)
+
+    def send_all_details(self) -> "SendAllDetails":
+        """For the review window of a Send all: what it covers, the fee, what arrives and the hidden-address note.
+
+        Each is None when there is nothing to say. Amounts are left out while balances are hidden.
+        """
+        if not self.send_all.isChecked():
+            return SendAllDetails()
+        address = self.own_source.currentData() if self.own_tab.isChecked() else self.source.currentData()
+        total = self.total_spendable if address is None else self.spendable.get(address)
+        if self.coin_counts is None or self._pending_among(address):
+            coins = 0  # Pending coins are in the count but can't be spent yet: no figure beats a wrong one.
+        else:
+            coins = sum(self.coin_counts.values()) if address is None else self.coin_counts.get(address, 0)
+        fee = FEE_PER_COIN * coins if coins else None
+        fee_text = None
+        if fee is not None:
+            fee_text = (
+                f"About {format_htn_exact(fee)} HTN: {format_htn_exact(FEE_PER_COIN)} HTN "
+                f"for each of the {coins:,} coins spent"
+            )
+        amount = None if self.balances_hidden or total is None else f"{format_htn_exact(total)} HTN"
+        receives = None
+        if amount and fee is not None and total > fee:
+            receives = f"About {format_htn_exact(total - fee)} HTN"
+        return SendAllDetails(amount, fee_text, receives, self._hidden_included_text())
+
     def show_compounds(self, compounds: list[RunningCompound]) -> None:
         """Take in the auto-compounds running on this PC, wherever they were started."""
         self.compounds = compounds
         self._show_compound_notice()
+        self._check_amount()  # Review follows whether anything is compounding.
 
     def _wallet_addresses(self) -> list[str]:
         return sorted(set(self.spendable) | set(self.receive_addresses) | set(self.from_addresses or []))
@@ -549,67 +680,47 @@ class SendPage(QWidget):
         wallet = self._wallet_addresses()
         return [address for address in wallet if any(c.covers(address, wallet) for c in self.compounds)]
 
-    def _chosen_from(self) -> tuple[bool, str | None]:
-        """Whether a From is chosen, and which address: None means "Any address"."""
-        if self.tab_group.checkedButton() is None:
-            return False, None
-        if self.own_tab.isChecked():
-            address = self.own_source.currentData()
-            return address is not None, address
-        return True, self.source.currentData()
-
-    def send_may_hit_compound(self, from_address: str | None) -> bool:
-        """Whether a send from this address (None for "Any address") draws on coins being compounded."""
-        compounding = self.compounding_addresses()
-        return bool(compounding) if from_address is None else from_address in compounding
-
     def _show_compound_notice(self) -> None:
-        chosen, address = self._chosen_from()
-        if not chosen or not self.send_may_hit_compound(address):
+        """Nothing can be sent while any auto-compound runs: it keeps moving the coins, and coins it has just
+        moved can't be spent for a few minutes. The notice offers to stop them; Review stays off until then."""
+        if not self.compounds:
             self.notice_holder.hide()
             return
-        moved = "Coins it has just moved can't be spent for about 3 minutes"
-        if address is None:
-            count = len(self.compounding_addresses())
-            self.notice_title.setText(f"Auto-compound is running on {count} of your addresses")
-            them = "it" if count == 1 else "them"
-            self.notice_text.setText(
-                f'"Any address" may spend from {them}. {moved}, so this send may fail. '
-                "To be sure, stop auto-compound and wait about 3 minutes."
-            )
-            self.notice_button.setText("Show on Wallet page")
-        elif self.send_all.isChecked():
-            self.notice_title.setText("Stop auto-compound before Send all")
-            self.notice_text.setText(
-                f"Auto-compound is running on this address. {moved}, so Send all would leave them behind or "
-                "fail. Stop it, wait about 3 minutes, then send."
-            )
-            self.notice_button.setText("Stop auto-compound")
-        else:
-            self.notice_title.setText("Auto-compound is running on this address")
-            self.notice_text.setText(
-                "It keeps moving this address's coins, and moved coins can't be spent for about 3 minutes, "
-                "so this send may fail. To be sure, stop auto-compound and wait about 3 minutes."
-            )
-            self.notice_button.setText("Stop auto-compound")
+        self.notice_title.setText("Stop auto-compound before sending")
+        self.notice_text.setText(
+            f"{compound_running_text(len(self.compounding_addresses()))} Nothing can be sent while it runs. Coins "
+            "it has just moved show as Pending for a few minutes and can't be sent until then."
+        )
+        self.notice_button.setText("Stop auto-compound")
         self.notice_holder.show()
 
+    def _can_review(self, problem: str | None = None) -> bool:
+        return not self.switched_off and problem is None and not self.compounds
+
     def _notice_button_clicked(self) -> None:
-        _chosen, address = self._chosen_from()
-        if address is None:
-            self.wallet_page_requested.emit()
-        else:
-            self.stop_compound_requested.emit(address)
+        self.stop_compounds_requested.emit()
 
     def show_balance(self, balance: WalletBalance) -> None:
         """Take in what each address can spend, which only touches the lists when something changed."""
         self.spendable = {entry.address: entry.available for entry in balance.addresses}
         self.total_spendable = balance.available
-        self.set_from_addresses([entry.address for entry in balance.addresses])
+        self.last_balance = balance
+        self.set_from_addresses([
+            entry.address for entry in balance.addresses if entry.address not in self.hidden
+        ])
         self._refresh_own_lists()
         self._show_all_spendable()
         self._show_available()
         self._show_compound_notice()
+        self._show_hidden_notice()
+
+    def set_hidden(self, hidden: set[str]) -> None:
+        """Take in what Manage addresses leaves out. A send already filled in from or to one of those is
+        cleared, rather than quietly changing to another address."""
+        newly = hidden - self.hidden
+        self.hidden = set(hidden)
+        if {self.source.currentData(), self.own_source.currentData(), self.own_target.currentData()} & newly:
+            self.clear()
 
     def set_receive_addresses(self, addresses: list[str]) -> None:
         """`balance` can leave out an address holding nothing, so `show-addresses` fills the gaps."""
@@ -620,6 +731,8 @@ class SendPage(QWidget):
         """htnwallet can't be read, so nothing it said earlier can be relied on."""
         self.spendable = {}
         self.total_spendable = None
+        self.coin_counts = None
+        self.last_balance = None
         self.receive_addresses = []
         self.source.setCurrentIndex(0)  # A different wallet may come next: none of these is chosen.
         self.set_from_addresses([])
@@ -627,9 +740,11 @@ class SendPage(QWidget):
         self._show_all_spendable()
         self._show_available()
         self._show_compound_notice()
+        self._show_hidden_notice()
 
     def set_balances_hidden(self, hidden: bool) -> None:
         self.balances_hidden = hidden
+        self._show_hidden_notice()
         self._refresh_own_lists()
         self._show_all_spendable()
         self._show_available()
@@ -646,7 +761,7 @@ class SendPage(QWidget):
             return
         chosen = self.source.currentData()
         self.from_addresses = addresses
-        listed = list(addresses)
+        listed = quantum_first(list(addresses), self.creation_order)
         if chosen is not None and chosen not in listed:
             # The chosen address has dropped out of htnwallet's balance list, such as when its coins
             # were just compounded away. It stays chosen, now with nothing to spend, rather than
@@ -658,6 +773,8 @@ class SendPage(QWidget):
         for address in listed:
             self.source.addItem(address_text(address, self.labels), address)
             self.source.setItemData(self.source.count() - 1, address, Qt.ItemDataRole.ToolTipRole)
+            if is_quantum(address):
+                self.source.setItemIcon(self.source.count() - 1, shield_icon())
         self.source.setCurrentIndex(max(0, self.source.findData(chosen)))
         self.source.blockSignals(False)
 
@@ -719,7 +836,7 @@ class SendPage(QWidget):
             self.show_error(problem)
         elif self.error.text() in self._balance_errors():
             self._clear_error()
-        self.review.setEnabled(not self.switched_off and problem is None)
+        self.review.setEnabled(self._can_review(problem))
 
     @staticmethod
     def _balance_errors() -> tuple[str, ...]:
@@ -741,13 +858,14 @@ class SendPage(QWidget):
         self.own_source.setCurrentIndex(-1)
         self.own_target.setCurrentIndex(-1)
         self._clear_error()
-        self.review.setEnabled(not self.switched_off)
+        self.review.setEnabled(self._can_review())
         self.available.hide()
         self.tab_group.setExclusive(False)  # An exclusive group refuses to leave nothing chosen.
         self.own_tab.setChecked(False)
         self.other_tab.setChecked(False)
         self.tab_group.setExclusive(True)
         self.notice_holder.hide()
+        self.hidden_holder.hide()
         self.form.hide()
 
     def _tab_toggled(self, checked: bool) -> None:
@@ -764,10 +882,12 @@ class SendPage(QWidget):
         self._clear_error()
         self._show_available()
         self._show_compound_notice()
+        self._show_hidden_notice()
         self.form.show()
 
     def _refresh_own_lists(self) -> None:
-        addresses = sorted(set(self.spendable) | set(self.receive_addresses))
+        known = (set(self.spendable) | set(self.receive_addresses)) - self.hidden
+        addresses = quantum_first(sorted(known), self.creation_order)
         self._fill_own_list(self.own_source, addresses)
         chosen = self.own_source.currentData()
         # Sending to the same address would only pay a fee. If To was that address, it empties
@@ -790,6 +910,8 @@ class SendPage(QWidget):
         for row, (text, address) in enumerate(rows):
             combo.addItem(text, address)
             combo.setItemData(row, address, Qt.ItemDataRole.ToolTipRole)
+            if is_quantum(address):
+                combo.setItemIcon(row, shield_icon())
         combo.setCurrentIndex(combo.findData(chosen) if chosen else -1)
         combo.blockSignals(False)
 
@@ -804,6 +926,7 @@ class SendPage(QWidget):
         self._clear_error()
         self._show_available()
         self._show_compound_notice()
+        self._show_hidden_notice()
 
     def _show_all_spendable(self) -> None:
         """Say how much Send all covers: what the From address holds, or all of it for any address."""
@@ -836,6 +959,7 @@ class SendPage(QWidget):
         self._clear_error()
         self._check_amount()
         self._show_compound_notice()
+        self._show_hidden_notice()
 
     def _review_clicked(self) -> None:
         if self.tab_group.checkedButton() is None:
@@ -873,6 +997,8 @@ class _AddressRow(QFrame):
 class ReceivePage(QWidget):
     """A QR code for the selected address, and every address with a copy button."""
 
+    add_address_clicked = Signal()
+
     def __init__(self, network: str) -> None:
         super().__init__()
         self.network = network
@@ -907,17 +1033,24 @@ class ReceivePage(QWidget):
         layout.addLayout(body, stretch=1)
         self.show_message("htnwallet isn't running. Press Start to run it.")
 
-    def show_message(self, message: str) -> None:
+    def show_message(self, message: str, with_add_button: bool = False) -> None:
         self.addresses = []
         self.current_address = None
         self.rows_by_address = {}
         clear_layout(self.rows)
         self.rows.addWidget(label(message, "muted"))
+        if with_add_button:
+            # A new wallet has no address yet, and getting one is the first thing its owner needs.
+            self.add_button = QPushButton("+  Add new address")
+            self.add_button.setObjectName("primary")
+            fixed_width(170, self.add_button)
+            self.add_button.clicked.connect(self.add_address_clicked)
+            self.rows.addWidget(self.add_button, alignment=Qt.AlignmentFlag.AlignLeft)
         self.qr.set_text(None)
         self.selected.setText("")
         self.qr_panel.setVisible(False)
 
-    def show_addresses(self, addresses: list[str]) -> None:
+    def show_addresses(self, addresses: list[str], all_hidden: bool = False) -> None:
         valid = []
         for address in addresses:
             try:
@@ -925,7 +1058,10 @@ class ReceivePage(QWidget):
             except InvalidInput:
                 continue  # Never offer something that isn't an address for this network.
         if not valid:
-            self.show_message("This wallet has no receiving addresses yet. Use Add new address on the Wallet page.")
+            if all_hidden:
+                self.show_message("All your addresses are hidden. Change that in Manage addresses on the Wallet page.")
+            else:
+                self.show_message(NO_ADDRESS_YET_TEXT, with_add_button=True)
             return
         if valid == self.addresses:
             return
@@ -946,6 +1082,8 @@ class ReceivePage(QWidget):
         row.clicked.connect(lambda: self._select(address))
         layout = QHBoxLayout(row)
         layout.setContentsMargins(14, 8, 10, 8)
+        if is_quantum(address):
+            layout.addWidget(ShieldMark(), 0, Qt.AlignmentFlag.AlignVCenter)
         text = label(shorten_address(address), "address")
         text.setToolTip(address)
         layout.addWidget(text)

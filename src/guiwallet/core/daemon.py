@@ -4,6 +4,7 @@ The app identifies a daemon by the port it listens on, never by process name. Ot
 htnwallet.exe processes, such as a running auto-compound, must not be mistaken for it.
 """
 
+import re
 import socket
 import subprocess
 from dataclasses import dataclass
@@ -59,6 +60,19 @@ def running_daemon_version(tool_path: Path, context: WalletContext, port: int) -
     except ToolError:
         return None  # The port is taken, but whatever holds it didn't answer as a daemon.
     return result.stdout.strip() if result.succeeded else None
+
+
+def installed_version(tool_path: Path) -> str | None:
+    """The version of the htnwallet program itself ("2.19.2-48f90ef8e"), or None if it won't say.
+
+    Needs no daemon, so it can be asked before htnwallet is started.
+    """
+    try:
+        result = run_tool(tool_path, Tool.HTNWALLET, "version", [], timeout=10)
+    except ToolError:
+        return None
+    match = re.search(r"version\s+(\S+)", result.stdout) if result.succeeded else None
+    return match.group(1) if match else None
 
 
 def start_daemon(tool_path: Path, context: WalletContext, node_address: str, log_path: Path) -> subprocess.Popen:
@@ -162,9 +176,20 @@ def read_receive_addresses(tool_path: Path, context: WalletContext, port: int) -
     return parse_addresses(stdout)
 
 
-def create_address(tool_path: Path, context: WalletContext, port: int) -> str:
-    """Ask the daemon for the wallet's next receiving address. It can't be removed afterwards."""
-    stdout = _run_wallet_command(tool_path, "new-address", daemon_arguments(context), port, 30)
+def read_quantum_addresses(tool_path: Path, context: WalletContext, port: int) -> list[str]:
+    """The wallet's quantum-safe receiving addresses, oldest first (the order htnwallet lists them in)."""
+    arguments = [*daemon_arguments(context), "--address-type=mldsa44"]
+    stdout = _run_wallet_command(tool_path, "show-addresses", arguments, port, 30)
+    return parse_addresses(stdout, keep_order=True)
+
+
+def create_address(tool_path: Path, context: WalletContext, port: int, quantum: bool = False) -> str:
+    """Ask the daemon for the wallet's next receiving address. It can't be removed afterwards.
+
+    A quantum-safe one needs the wallet to have its quantum-safe keys: htnwallet refuses otherwise.
+    """
+    arguments = [*daemon_arguments(context), *(["--address-type=mldsa44"] if quantum else [])]
+    stdout = _run_wallet_command(tool_path, "new-address", arguments, port, 30)
     lines = [line.strip() for line in stdout.splitlines()]
     for index, line in enumerate(lines):
         if line == "New address:" and index + 1 < len(lines) and lines[index + 1]:

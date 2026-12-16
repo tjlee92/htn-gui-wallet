@@ -29,6 +29,7 @@ def validate_address(address: str, network: str) -> str:
     body = address[len(start):]
     if not body or any(character not in BECH32_CHARACTERS for character in body):
         raise InvalidInput("The address contains characters an address cannot have")
+    # No length check: a multisig address holds its whole script and runs to 120 characters or more.
     return address
 
 

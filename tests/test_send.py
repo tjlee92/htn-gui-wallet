@@ -26,7 +26,7 @@ from guiwallet.core.send import (
 from guiwallet.core.tools import CommandNotAllowed, Tool, WatchedRun, run_watched
 
 PYTHON = Path(sys.executable)
-ADDRESS = "hoosat:qq8f3kx7m2p9qz7n4we0s5ayr2d9vh4c6"
+ADDRESS = "hoosat:qq8f3kx7m2p9qz7n4we0s5ayr2d9vh4c6tzqq8f3kx7m2p9qz7n4we0s5ayr2"  # 61 after the colon
 TRANSACTION_ID = "ab" * 32
 CONTEXT = WalletContext("mainnet", "127.0.0.1:4282", Path("keys.json"))
 BROADCASTING = "Broadcasting 1 transaction(s)"

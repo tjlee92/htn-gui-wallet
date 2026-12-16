@@ -231,13 +231,12 @@ def test_figures_refresh_without_losing_the_compound_marks(app):
 # ----- The windows -----
 
 
-def test_start_window_sends_the_choice(app):
-    dialog = StartCompoundDialog(parent(), ONE, [ONE, TWO])
-    assert dialog.target.currentData() == ONE  # Same address first.
+def test_start_window_always_compounds_into_the_same_address(app):
+    dialog = StartCompoundDialog(parent(), TWO)
+    assert not hasattr(dialog, "target")  # There's no To to choose.
     assert not dialog.start_button.isEnabled()
     asked = []
     dialog.start_requested.connect(lambda *values: asked.append(values))
-    dialog.target.setCurrentIndex(1)
     dialog.interval.setText("90")
     dialog.password.setText("pw")
     dialog.start_button.click()
@@ -246,7 +245,7 @@ def test_start_window_sends_the_choice(app):
 
 
 def test_start_window_refuses_a_short_interval_and_recovers_after_an_error(app):
-    dialog = StartCompoundDialog(parent(), ONE, [ONE])
+    dialog = StartCompoundDialog(parent(), ONE)
     asked = []
     dialog.start_requested.connect(lambda *values: asked.append(values))
     dialog.interval.setText("3")

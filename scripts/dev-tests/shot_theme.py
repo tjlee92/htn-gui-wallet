@@ -119,7 +119,7 @@ try:
         shot(window, f"{mode}-4-settings.png")
         nav.button(5).click()
         shot(window, f"{mode}-5-about.png")
-        over(window, StartCompoundDialog(window, addresses[1], addresses), f"{mode}-6-compound.png")
+        over(window, StartCompoundDialog(window, addresses[1]), f"{mode}-6-compound.png")
         over(window, AddAddressDialog(window), f"{mode}-7-add-address.png")
         wizard = SetupWizard(None, options)
         wizard.show()

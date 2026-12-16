@@ -16,7 +16,7 @@ from PySide6.QtWidgets import QApplication, QMessageBox, QPushButton
 
 SCRATCH = Path(__file__).parent
 FAKE = SCRATCH / "fakewallet" / "bin"
-MOCKUPS = Path("T:/hoosatmain/guiwallet/mockups")
+MOCKUPS = SCRATCH.parents[1] / "mockups"  # Git-ignored, beside the scripts folder.
 PORT = 47941
 ADDRESS = "hoosat:qq8f3kx7m2p9qz7n4we0s5ayr2d9vh4c6tzqq8f3kx7m2p9qz7n4we0s5ayr2d9vh4c6"
 PASSWORD = "sample-only-password"

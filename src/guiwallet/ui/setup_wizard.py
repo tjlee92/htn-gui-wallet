@@ -614,6 +614,7 @@ class SetupWizard(QDialog):
         self.password_back, self.password_next = page.finish("Back", "Create")
         for box in (self.password, self.password_again):
             box.textChanged.connect(self._password_changed)
+            box.textChanged.connect(lambda _text: page.show_error(""))  # An old complaint, once they type again.
         self.password_back.clicked.connect(self._password_back_clicked)
         self.password_next.clicked.connect(self._password_next_clicked)
         self._password_changed()

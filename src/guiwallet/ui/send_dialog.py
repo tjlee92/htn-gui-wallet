@@ -4,7 +4,7 @@ from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QFontMetrics
 from PySide6.QtWidgets import QDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton, QVBoxLayout, QWidget
 
-from guiwallet.core.send import SendOutcome, SendRequest, SendResult
+from guiwallet.core.send import SendAllDetails, SendOutcome, SendRequest, SendResult
 from guiwallet.core.validation import InvalidInput, validate_password
 from guiwallet.ui.theme import app_icon
 from guiwallet.ui.widgets import CopyButton, TitleBar, label, same_width
@@ -34,6 +34,16 @@ def _add_detail(grid: QGridLayout, row: int, name: str, value: QLabel) -> None:
     grid.addWidget(value, row, 1)
 
 
+LONG_ADDRESS = 80  # Characters. A usual address is 68 with its prefix; only longer ones, such as multisig, are split.
+
+
+def _address_lines(address: str) -> str:
+    """The address as it is, or in lines of 68 for display only, so a long one can't widen the window."""
+    if len(address) <= LONG_ADDRESS:
+        return address
+    return "\n".join(address[start:start + 68] for start in range(0, len(address), 68))
+
+
 class SendDialog(QDialog):
     """Stays open until the outcome is known, and can't be closed while a send is running."""
 
@@ -41,9 +51,21 @@ class SendDialog(QDialog):
     cancel_requested = Signal()
     send_now_requested = Signal()
 
-    def __init__(self, parent: QWidget, request: SendRequest, command: str, show_debug: bool = False) -> None:
-        """`command` is shown, password masked, only when Settings has debug details switched on."""
+    def __init__(
+        self,
+        parent: QWidget,
+        request: SendRequest,
+        command: str,
+        show_debug: bool = False,
+        details: SendAllDetails | None = None,
+    ) -> None:
+        """`command` is shown, password masked, only when Settings has debug details switched on.
+
+        For a Send all, `details` says what it covers, the fee, what arrives and how much of it is on
+        addresses the user has hidden: whatever is missing is left out.
+        """
         super().__init__(parent)
+        self.details = details or SendAllDetails()
         self.show_debug = show_debug
         self.setWindowTitle("Confirm send")
         self.busy = False  # htnwallet is running, so the dialog can't be closed.
@@ -88,12 +110,16 @@ class SendDialog(QDialog):
         layout.addWidget(label("Confirm send", "dialogTitle"))
         layout.addWidget(label("This can't be undone once it's sent. Check the address and the amount.", "subtitle"))
 
-        amount = "All spendable HTN, minus the fee" if request.send_all else f"{request.amount} HTN"
+        amount = self._amount_text(request)
         rows = (
             # The address is never wrapped or cut off: the window takes its width from it.
-            ("To", _selectable(request.to_address, "fullAddress")),
+            ("To", _selectable(_address_lines(request.to_address), "fullAddress")),
             ("Amount", _selectable(amount, "dialogAmount", wrap=True)),
-            ("Fee", _selectable("0.0001 HTN for each coin spent", "dialogValue", wrap=True)),
+            ("Fee", _selectable(self.details.fee or "0.0001 HTN for each coin spent", "dialogValue", wrap=True)),
+        ) + (
+            (("They receive", _selectable(self.details.receives, "dialogAmount", wrap=True)),)
+            if request.send_all and self.details.receives else ()
+        ) + (
             ("From", _selectable(request.from_address or "Any address", "dialogValue")),
         )
         grid = QGridLayout()
@@ -103,6 +129,8 @@ class SendDialog(QDialog):
             _add_detail(grid, row, name, value)
         grid.setColumnStretch(1, 1)
         layout.addLayout(grid)
+        if self.details.hidden:
+            layout.addWidget(self._hidden_notice(self.details.hidden))
 
         if self.show_debug:
             layout.addWidget(self._debug_box("DEBUG: the command that will run", command))
@@ -135,6 +163,24 @@ class SendDialog(QDialog):
         layout.addLayout(buttons)
         self.password.setFocus()
 
+    def _amount_text(self, request: SendRequest) -> str:
+        if not request.send_all:
+            return f"{request.amount} HTN"
+        return f"All spendable: {self.details.amount}" if self.details.amount else "All spendable HTN"
+
+    def _hidden_notice(self, text: str) -> QFrame:
+        """Amber, like the Send page's: this Send all takes coins from addresses the user has hidden."""
+        notice = QFrame()
+        notice.setObjectName("notice")
+        words = QVBoxLayout(notice)
+        words.setContentsMargins(14, 11, 12, 11)
+        words.setSpacing(3)
+        words.addWidget(label("Includes hidden addresses", "noticeTitle"))
+        body = label(text)
+        body.setWordWrap(True)
+        words.addWidget(body)
+        return notice
+
     def _build_waiting_view(self, request: SendRequest) -> QWidget:
         view = QWidget()
         layout = QVBoxLayout(view)
@@ -147,9 +193,8 @@ class SendDialog(QDialog):
         grid = QGridLayout()
         grid.setHorizontalSpacing(16)
         grid.setVerticalSpacing(8)
-        amount = "All spendable HTN, minus the fee" if request.send_all else f"{request.amount} HTN"
-        _add_detail(grid, 0, "To", _selectable(request.to_address, "fullAddress"))
-        _add_detail(grid, 1, "Amount", _selectable(amount, "dialogAmount", wrap=True))
+        _add_detail(grid, 0, "To", _selectable(_address_lines(request.to_address), "fullAddress"))
+        _add_detail(grid, 1, "Amount", _selectable(self._amount_text(request), "dialogAmount", wrap=True))
         grid.setColumnStretch(1, 1)
         layout.addLayout(grid)
         self.countdown = label("", "dialogValue")

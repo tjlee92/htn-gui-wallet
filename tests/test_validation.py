@@ -10,7 +10,7 @@ from guiwallet.core.validation import (
     validate_password,
 )
 
-ADDRESS = "hoosat:qqqqpzry9x8gf2"
+ADDRESS = "hoosat:qqqqpzry9x8gf2tvdw0s3jn54khce6mua7lqpzry9x8gf2tvdw0s3jn54khce"  # 61 after the colon
 
 
 @pytest.mark.parametrize("amount", ["1", "0.1", "12.5", "1234.12345678", "999999999999", " 5 "])
@@ -25,6 +25,13 @@ def test_accepts_amounts_htnwallet_accepts(amount):
 def test_refuses_bad_amounts(amount):
     with pytest.raises(InvalidInput):
         validate_amount(amount)
+
+
+def test_any_address_length_passes_because_multisig_addresses_are_long():
+    body = ADDRESS.partition(":")[2]
+    for length in (61, 63, 120, 173):  # Single key, ECDSA, 1-of-2 and 2-of-3 multisig.
+        address = "hoosat:" + (body * 3)[:length]
+        assert validate_address(address, "mainnet") == address
 
 
 def test_address_must_match_the_network():
@@ -109,5 +116,5 @@ def test_send_needs_exactly_one_of_amount_and_send_all():
 
 def test_testnet_context_adds_the_network_flag():
     context = WalletContext("testnet", "localhost:14282")
-    arguments = send_arguments(context, "hoosattest:qqqq", "pw", send_all=True)
+    arguments = send_arguments(context, "hoosattest:" + ADDRESS.partition(":")[2], "pw", send_all=True)
     assert "--testnet" in arguments and "--send-all" in arguments

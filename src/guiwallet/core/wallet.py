@@ -91,9 +91,13 @@ def parse_coins(stdout: str) -> WalletCoins:
     return WalletCoins(total, counts)
 
 
-def parse_addresses(stdout: str) -> list[str]:
-    """Read the output of `htnwallet show-addresses`, ignoring its header and closing note."""
-    return sorted(line.strip() for line in stdout.splitlines() if line.startswith(ADDRESS_PREFIXES))
+def parse_addresses(stdout: str, keep_order: bool = False) -> list[str]:
+    """Read the output of `htnwallet show-addresses`, ignoring its header and closing note.
+
+    Sorted, unless keep_order: the order htnwallet lists them in is the order they were made.
+    """
+    found = [line.strip() for line in stdout.splitlines() if line.startswith(ADDRESS_PREFIXES)]
+    return found if keep_order else sorted(found)
 
 
 def format_htn(amount: Decimal) -> str:

@@ -55,9 +55,16 @@ ALLOWED_COMMANDS = {
     },
 }
 
-# Only the Setup Wizard runs these, and only through run_setup_command: they make a wallet, or (the
-# dump) read back the seed phrase of the wallet it has just made. run_tool refuses them.
-SETUP_COMMANDS = {"create", "dump-unencrypted-data", "import-web-wallet", "import-private-key"}
+# Only run through run_setup_command: the Setup Wizard's, which make a wallet or (the dump) read back the
+# seed phrase of the wallet it has just made, and Turn on quantum-safe addresses' generate-mldsa44-keys,
+# which adds keys to the wallet file. run_tool refuses them.
+SETUP_COMMANDS = {
+    "create",
+    "dump-unencrypted-data",
+    "import-web-wallet",
+    "import-private-key",
+    "generate-mldsa44-keys",
+}
 
 # PILOT: while the interface is being tried out, these are refused even though they're on the list
 # above. `send` was taken off for the first real send tests. Add it back to switch sending off.
