@@ -19,7 +19,6 @@ UNUSED_MODULES = [
 UNUSED_FILES = (
     "opengl32sw",  # Software graphics driver; plain forms don't use OpenGL.
     "qt6network",
-    "qt6svg",
     "qt6pdf",
     "qt6opengl",
     "qt6qml",
@@ -37,8 +36,9 @@ UNUSED_FILES = (
     "qminimal",
 )
 if sys.platform == "win32":
-    # Linux keeps these: input methods (accents, other alphabets) and the screen-less mode its tests use.
-    UNUSED_FILES += ("/platforminputcontexts/", "qoffscreen")
+    # Linux keeps these: input methods (accents, other alphabets), the screen-less mode its tests use, and
+    # Qt's SVG library, which the plugin that draws title bars on GNOME's Wayland desktop can't load without.
+    UNUSED_FILES += ("/platforminputcontexts/", "qoffscreen", "qt6svg")
 
 
 def wanted(entry):

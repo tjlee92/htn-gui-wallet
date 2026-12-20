@@ -2,6 +2,7 @@
 
 import sys
 
+from PySide6.QtCore import QLoggingCategory
 from PySide6.QtWidgets import QApplication, QDialog
 
 from guiwallet.core.settings import load_settings, save_settings, settings_path
@@ -12,7 +13,14 @@ from guiwallet.ui.single_instance import SingleInstance
 from guiwallet.ui.theme import app_icon, apply_theme
 
 
+def quiet_qt_logs() -> None:
+    """Keep Qt's text input warnings on Linux (Wayland) out of the terminal: they repeat, and users can do
+    nothing about them. The QT_LOGGING_RULES environment variable still overrides this."""
+    QLoggingCategory.setFilterRules("qt.qpa.wayland.textinput=false")
+
+
 def main() -> int:
+    quiet_qt_logs()
     application = QApplication(sys.argv)
     application.setApplicationName(APP_NAME)
     settings = load_settings()

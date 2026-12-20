@@ -201,6 +201,7 @@ NOT_RUNNING_MESSAGE = "htnwallet isn't running. Press Start to run it."
 LOADING_MESSAGE = "Loading your wallet... A wallet with many coins can take a minute."
 STARTING_MESSAGE = "Starting htnwallet... This takes a few seconds."
 CHECKING_MESSAGE = "Looking for htnwallet..."
+NO_WALLET_MESSAGE = "No wallet file found. Open Setup Wizard in Settings to create, restore or choose one."
 SENDING_MESSAGE = "A send is in progress. Please wait a few seconds for it to finish."
 # While Transaction History is on screen, new transactions are read on opening it and then this often.
 HISTORY_REFRESH_SECONDS = 60
@@ -987,6 +988,12 @@ class MainWindow(QMainWindow):
         version = installed_version(tool)
         if version is not None and not htnwallet_supports(version):
             self._show_too_old(version)  # Not started: this app needs quantum-safe addresses to work.
+            return
+        # htnwallet runs in its own folder, so that is where it looks for a relative path.
+        if not (tool.parent / wallet_file(self.settings)).is_file():
+            self._show_not_running("No wallet file yet")
+            self.wallet_page.show_message(NO_WALLET_MESSAGE)
+            self.receive_page.show_message(NO_WALLET_MESSAGE)
             return
         if not is_official(self.settings.node_address):
             self._start_on(tool, self.settings.node_address, None)
