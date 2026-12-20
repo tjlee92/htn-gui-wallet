@@ -7,9 +7,9 @@ are all done by `htnwallet`, unmodified.
 > **Requires HTND.** This app needs `htnwallet` and `htnctl` from the official Hoosat node software,
 > **[HTND](https://github.com/HoosatNetwork/HTND)**, and a Hoosat node to connect to (with
 > `--utxoindex` on). Get them from HTND's releases page and put them in the same folder as this app.
-> **Version 1.3.0 needs `htnwallet` 2.19.2 or newer**: with an older one the app says so and doesn't start it.
+> **Version 1.3.0 and newer need `htnwallet` 2.19.2 or newer**: with an older one the app says so and doesn't start it.
 
-Version 1.3.0, for Windows and Linux.
+Version 1.3.1, for Windows and Linux.
 
 - **Create or restore a wallet** with the Setup Wizard: a new 24-word seed phrase, or restore from a
   seed phrase, an HTN web wallet backup, or a private key.
